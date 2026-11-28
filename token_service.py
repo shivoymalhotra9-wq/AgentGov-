@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentGov Day 2 - token service, standalone version 1.
+"""AgentGov Day 2 - token service, version 2.
 
 Two keys, two jobs:
   token_private.pem - mints tokens. Token service only. Never share,
@@ -9,30 +9,36 @@ Two keys, two jobs:
 
 A token is a RS256 JWT, 5 minutes only:
   sub  = agent id, e.g. infra-drafter
-  group = agent's group, e.g. infra-drafters
-  capability = e.g. DRAFT_WRITE
+  group = agent's group, from agents.yaml, e.g. infra-drafters
+  capability = from agents.yaml, e.g. DRAFT_WRITE
   iss  = agentgov-token-service
   iat  = issued now, exp = now + 5 minutes
 
+v2 change over v1: mint reads agents.yaml, it does not hard-code
+the drafter. Any of the 3 agents can be minted for, with the group
+and capability from the registry. Unknown agent = no token.
+Suspended agent (status != active) = no token. That is the kill
+switch at mint time - the shim also re-checks status on every call.
+
 The language model never sees a token. The shim never mints one.
 
-Usage, one step at a time, from inside the AgentGov folder:
+Usage, from inside the AgentGov folder:
   python3 token_service.py mint infra-drafter
-      - creates keys on first run, prints a token
+  python3 token_service.py mint security-auditor
+  python3 token_service.py mint infra-deployer-nonprod
   python3 token_service.py verify <token>
-      - prints the decoded token, or BLOCK / expired / invalid
-
-This file does NOT change the shim yet. That is the next session.
 """
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
+import yaml
 
 BASE = Path(__file__).parent
 PRIVATE_KEY_FILE = BASE / "token_private.pem"
 PUBLIC_KEY_FILE = BASE / "token_public.pem"
+AGENTS_FILE = BASE / "agents.yaml"
 
 
 def load_or_create_keys():
@@ -62,6 +68,16 @@ def load_or_create_keys():
     return private_pem, public_pem
 
 
+def load_agents():
+    """Return {agent_id: entry} from agents.yaml."""
+    with open(AGENTS_FILE, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    agents = {}
+    for entry in data.get("agents", []):
+        agents[str(entry.get("id"))] = entry
+    return agents
+
+
 def mint(agent_id, group, capability, minutes=5):
     private_pem, _public_pem = load_or_create_keys()
     now = datetime.now(timezone.utc)
@@ -74,6 +90,24 @@ def mint(agent_id, group, capability, minutes=5):
         "exp": now + timedelta(minutes=minutes),
     }
     return jwt.encode(payload, private_pem, algorithm="RS256")
+
+
+def mint_for_agent(agent_id):
+    """Mint for one agent from the registry. Returns (token, error)."""
+    try:
+        agents = load_agents()
+    except Exception as e:
+        return None, "BLOCK - cannot read agents.yaml: " + str(e)
+    agent = agents.get(agent_id)
+    if agent is None:
+        return None, "BLOCK - unknown agent: " + agent_id
+    if str(agent.get("status")) != "active":
+        return None, "BLOCK - agent is not active: " + agent_id
+    group = str(agent.get("group"))
+    capability = str(agent.get("capability"))
+    if not group or not capability:
+        return None, "BLOCK - agent has no group/capability in registry: " + agent_id
+    return mint(agent_id, group, capability, minutes=5), None
 
 
 def verify(token):
@@ -89,13 +123,11 @@ def main():
         print("Usage: python3 token_service.py mint <agent_id> | verify <token>")
         return 1
     if sys.argv[1] == "mint":
-        # v1: drafter only, hard-coded group/capability from agents.yaml.
-        # Later versions will read agents.yaml instead of hard-coding.
         agent_id = sys.argv[2] if len(sys.argv) > 2 else "infra-drafter"
-        if agent_id != "infra-drafter":
-            print("v1 mints only for infra-drafter, for now.")
+        token, err = mint_for_agent(agent_id)
+        if err:
+            print(err)
             return 1
-        token = mint(agent_id, "infra-drafters", "DRAFT_WRITE", minutes=5)
         print(token)
         return 0
     if sys.argv[1] == "verify":
