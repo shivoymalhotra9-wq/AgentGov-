@@ -1,0 +1,20 @@
+item: ITEM-001
+title: Create a private VCN
+resource: VCN
+target: Non-Production
+vcn_cidr: 10.0.0.0/16
+subnet_cidr: 10.0.1.0/24
+public_ip: 'No'
+assignee: infra-drafter
+requester: Shivoy Malhotra
+priority: Low
+status: Run complete - in Non-Production, Production BLOCK at Shim (human required)
+last_reason: ALLOW - group infra-deployers-nonprod can manage deployments
+created: '2026-12-15T16:18:04'
+updated: '2026-12-15T16:18:19'
+verification_status: VERIFIED
+verification_fingerprint: 99936435f4884e5b9b4627067a230649d70fd09321b4d079ad4beb705d75c7b5
+verification_reason: All fingerprints match - Drafts, Non-Production and Production
+  are 99936435f488..., matching the audit fingerprint, audit verdict PASS, Production
+  content checks pass.
+verification_time: '2026-12-15T16:18:19'

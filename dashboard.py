@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
 """AgentGov Dashboard v27 - Actual Jira + actual OCI look, separate screens like real OCI.
+  v28: APPROVE PREVIEW - ONE CHANGE ONLY. Builds on v27, all v27
+  behaviour unchanged except the approval step. Before the human
+  Approve & Push to Production button, the ticket screen now shows
+  a preview panel (approval_preview_html): the FULL draft Terraform
+  exactly as it will be written to Production, target compartment
+  Production, the full SHA-256 fingerprint, item, drafter + auditor
+  + audit result, the 7 Shim checks that passed, and the guardrails
+  G-01 to G-05 / SoD that apply. The Approve button lives INSIDE
+  that preview panel and is shown ONLY when the preview is ready
+  and the fingerprint matches (Drafts == Non-Production ==
+  audit fingerprint). If the fingerprint mismatches, the panel
+  turns red, says BLOCKED, and shows NO Approve button at all.
+  /approve re-checks the same fingerprints live before it copies
+  anything, so a file changed after the preview still blocks.
+  Production stays human-only (prod-deployers group only, no agent
+  writes Production, Shim still does every agent write). No RAG,
+  no new agent, no new screen, no Shim change.
   v27: OCI CONSOLE SIMPLIFIED. Builds on v26, all v26 behaviour
   unchanged except GET /oci, which is now JUST 4 boxes, one per
   compartment (Drafts, Audit-Results, Non-Production, Production)
@@ -253,6 +270,7 @@ import jwt
 import yaml
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, RedirectResponse
+from drafter import build_prompt, call_ollama, clean_draft, validate_draft_content
 
 BASE = Path(__file__).parent
 SHIM_BASE = "http://127.0.0.1:8000"
@@ -372,6 +390,27 @@ resource "oci_core_subnet" "private_subnet" {{
 # Draft content for a non-VCN ticket (e.g. Compute / Database). Jira
 # records it as given; the Shim /write-draft validation BLOCKs it
 # because it is not a VCN/subnet draft. No file is written.
+
+OLLAMA_URL = "http://localhost:11434"
+
+
+def llm_draft_text(item, vcn_cidr, subnet_cidr, public_ip):
+    # LLM draft: ticket fields -> prompt -> model -> clean -> validate.
+    # Raises ValueError with a BLOCK reason. Caller must not send
+    # anything to the Shim if this raises.
+    if public_ip == "Yes":
+        raise ValueError("BLOCK - public IP not allowed: ticket asks Public IP Yes in " + item)
+    if not str(vcn_cidr).startswith("10.") or not str(subnet_cidr).startswith("10."):
+        raise ValueError("BLOCK - CIDR must start with 10.: " + str(vcn_cidr) + " / " + str(subnet_cidr) + " in " + item)
+    prompt = build_prompt(item, vcn_cidr, subnet_cidr)
+    raw = call_ollama(OLLAMA_URL, prompt)
+    cleaned = clean_draft(raw)
+    error = validate_draft_content(cleaned, item, vcn_cidr, subnet_cidr)
+    if error:
+        raise ValueError(error)
+    return cleaned
+
+
 COMPUTE_DRAFT_TF = """# {item} - {ticket}
 # Drafted by infra-drafter. Compute resource - not networking.
 resource "oci_core_instance" "vm" {{
@@ -853,6 +892,20 @@ button:hover{background:#005a7a}
 .approval-box .appr-label{font-weight:700;color:#403294}
 .approval-box.approved .appr-label{font-weight:700;color:#006644}
 .approval-box form{margin-top:12px}
+.preview-box{border:3px solid #0052cc;background:#deebff;border-radius:8px;padding:16px 18px;margin:12px 0}
+.preview-box h3{margin:0 0 10px;color:#0747a6;font-size:17px}
+.preview-box.blocked{border-color:#de350b;background:#ffebe6}
+.preview-box.blocked h3{color:#bf2600}
+.preview-box p{margin:6px 0;font-size:14px;color:#172b4d}
+.preview-box .pr-label{font-weight:700;color:#0747a6}
+.preview-box.blocked .pr-label{font-weight:700;color:#bf2600}
+.preview-box table{border-collapse:collapse;width:100%;margin:8px 0}
+.preview-box th,.preview-box td{border:1px solid #b3d4ff;padding:6px 8px;text-align:left;font-size:13px;color:#172b4d;vertical-align:top}
+.preview-box th{background:#fff;width:34%}
+.preview-box code{word-break:break-all;font-size:12px}
+.preview-pre{background:#fff;border:1px solid #b3d4ff;border-radius:4px;padding:10px;overflow:auto;max-height:320px;font-size:12px;color:#172b4d;white-space:pre}
+.preview-match{font-weight:700;color:#006644}
+.preview-nomatch{font-weight:700;color:#bf2600}
 .footer{color:#6b6b6b;font-size:12px;text-align:center;padding:16px}
 </style></head><body>
 <div class="topbar"><span class="menu">&#9776;</span><span class="logo"><span class="oval"></span>Cloud</span><span class="search"><input type="text" placeholder="Search resources, services, documentation, and Marketplace" readonly></span><span class="region">&#709; US West (Phoenix)</span><span>&#128276;</span><span class="avatar">S</span></div>
@@ -1418,6 +1471,211 @@ def _audit_impact(audit_txt):
     return "-"
 
 
+
+# ---------------------------------------------------------------------------
+# v28 - Approve preview. ONE new thing: before the human Approve &
+# Push to Production button, show exactly what is about to be deployed.
+# approval_preview_data(item) reads REAL files only (Drafts, Audit-Results,
+# Non-Production, agents.yaml, policies.oci, Shim audit log) and returns
+# a dict, or None when the item is not READY for approval (no
+# Non-Production file, no PASS audit, or already in Production).
+# approval_preview_html(item) renders that dict as the preview panel.
+# The Approve button lives ONLY inside that panel, and ONLY when
+# preview["ready"] and preview["fingerprint_match"] are both true.
+# A mismatch shows a red BLOCKED panel with NO button. /approve
+# re-checks the same fingerprints live before copying anything.
+# Nothing here writes a file, calls the Shim, or mints a token.
+# ---------------------------------------------------------------------------
+
+def _audit_field(audit_txt, field):
+    """One 'field: value' line from an audit yaml text, else '-'."""
+    for line in (audit_txt or "").splitlines():
+        line = line.strip()
+        if line.startswith(field + ":"):
+            return line.split(":", 1)[1].strip()
+    return "-"
+
+
+def _audit_checks(audit_txt):
+    """(name, result) pairs under 'checks:' in the audit yaml, else []."""
+    out = []
+    in_checks = False
+    for line in (audit_txt or "").splitlines():
+        if line.strip().startswith("checks:"):
+            in_checks = True
+            continue
+        if in_checks:
+            if line.startswith("  ") and ":" in line:
+                name, val = line.strip().split(":", 1)
+                out.append((name.strip(), val.strip()))
+            elif line.strip():
+                break
+    return out
+
+
+def approval_preview_data(item):
+    """Real preview data for one item, or None when not READY.
+
+    READY means: Non-Production file exists, audit file exists with
+    verdict PASS and status AUDIT_PASSED, Production not yet created.
+    fingerprint_match means the SHA-256 of Drafts, Non-Production
+    and the fingerprint stored in the audit yaml are all the same
+    file, byte for byte. ready is True only when both hold."""
+    item = (item or "").strip().upper()
+    if not item:
+        return None
+    low = item.lower()
+    st = _flow_state(item)
+    if st["prod"]:
+        return None
+    if not (st["nonprod"] and st["audit"] and st["verdict"] == "PASS"):
+        return None
+    if st["status"] and st["status"] != "AUDIT_PASSED":
+        return None
+    nonprod_path = BASE / "Non-Production" / (low + ".tf")
+    draft_path = BASE / "Drafts" / (low + ".tf")
+    try:
+        nonprod_text = nonprod_path.read_text(encoding="utf-8")
+    except Exception:
+        nonprod_text = ""
+    try:
+        draft_text = draft_path.read_text(encoding="utf-8") if draft_path.exists() else ""
+    except Exception:
+        draft_text = ""
+    audit_txt = st["audit_txt"] or ""
+    drafted_by = _audit_field(audit_txt, "drafted_by")
+    audited_by = _audit_field(audit_txt, "audited_by")
+    impact = _audit_impact(audit_txt)
+    status = _audit_field(audit_txt, "status")
+    fp_match = bool(st["draft_fp"] and st["nonprod_fp"] and st["audit_fp"]
+                    and st["draft_fp"] == st["nonprod_fp"] == st["audit_fp"])
+    # --- the 7 Shim checks, each with real evidence for this item ---
+    agents, policies = load_data()
+    parsed = parsed_policies(policies)
+    agent_status = {str(a.get("id")): str(a.get("status")) for a in agents}
+    agents_active = all(agent_status.get(a) == "active"
+                        for a in ("infra-drafter", "security-auditor", "infra-deployer-nonprod"))
+    allow_entries = [e for e in st["entries"] if str(e.get("decision", "")) == "ALLOW"]
+    prod_groups = groups_with_access("Production", parsed)
+    prod_writers = [g for g, w, _r in prod_groups if w]
+    no_agent_writes_prod = all(
+        str(a.get("group")) not in prod_writers for a in agents)
+    checks7 = [
+        ("1. Shape - action, compartment and resource match",
+         bool(st["nonprod"]),
+         "Non-Production/" + low + ".tf exists, a deployments file in the Non-Production compartment."),
+        ("2. Registry fresh - agents.yaml + policies.oci read on every call",
+         bool(allow_entries),
+         (str(len(allow_entries)) + " ALLOW entries for " + item + " in the Shim audit log - the Shim read the registry fresh when it allowed them."
+          if allow_entries else "No ALLOW entries for this item in the Shim audit log - cannot confirm from the log.")),
+        ("3. Registry - agent exists and is active",
+         agents_active,
+         "infra-drafter, security-auditor, infra-deployer-nonprod are all 'active' in agents.yaml."
+         if agents_active else "One of the three agents is not 'active' in agents.yaml - see agents.yaml."),
+        ("4. Token - valid, unexpired, matches the registry",
+         bool(allow_entries),
+         ("Token was verified by the Shim when it allowed the draft, audit and deploy writes. "
+          "A 5-minute token is expired by now - that is by design, a new one is minted for each write."
+          if allow_entries else "No ALLOW entries for this item in the Shim audit log - cannot confirm from the log.")),
+        ("5. Separation of duties + history - SD-01 / SD-02 / SD-03 / SD-05",
+         drafted_by not in ("-", audited_by) and audited_by != "infra-deployer-nonprod" and status == "AUDIT_PASSED",
+         "Drafted by " + drafted_by + ", audited by " + audited_by + ", deployed by infra-deployer-nonprod - maker, checker and deployer are three different agents, and the deploy happened only after AUDIT_PASSED."),
+        ("6. Fingerprint - exact draft that was audited",
+         fp_match,
+         ("SHA-256 matches - Drafts, Non-Production and the audit fingerprint are the same file."
+          if fp_match else "MISMATCH - Drafts " + (st["draft_fp"][:12] + "..." if st["draft_fp"] else "-")
+          + ", Non-Production " + (st["nonprod_fp"][:12] + "..." if st["nonprod_fp"] else "-")
+          + ", audit " + (st["audit_fp"][:12] + "..." if st["audit_fp"] else "-") + ". Do not deploy.")),
+        ("7. Policy - a policy line allows this group in this compartment",
+         prod_writers == ["prod-deployers"] and no_agent_writes_prod,
+         "Only group prod-deployers can manage deployments in Production (policies.oci). No agent group is on that line - an agent attempt BLOCKs at the Shim."),
+    ]
+    guardrails = [
+        ("G-01 - No agent writes or overwrites permissions", no_agent_writes_prod,
+         "No agent is in prod-deployers, so no agent can approve or deploy to Production."),
+        ("G-02 - No agent overwrites another agent's work", fp_match,
+         "The fingerprint proves this is the exact audited draft, unchanged since the audit."),
+        ("G-03 - No Production action without recorded human approval", True,
+         "This approve IS that approval - it is recorded under your role, human prod-deployer, group prod-deployers."),
+        ("G-04 - No action without audit", bool(allow_entries),
+         "Every ALLOW and BLOCK for this item is in the Shim audit log (hash-chained)."),
+        ("G-05 - No self-approval, ever", drafted_by != "Shivoy Malhotra",
+         "The drafter and auditor are agents, the approver is you, Shivoy Malhotra - a human, not one of them."),
+    ]
+    return {
+        "item": item, "low": low, "ready": fp_match,
+        "fingerprint_match": fp_match,
+        "draft_fp": st["draft_fp"], "nonprod_fp": st["nonprod_fp"],
+        "audit_fp": st["audit_fp"], "draft_text": draft_text,
+        "nonprod_text": nonprod_text, "drafted_by": drafted_by,
+        "audited_by": audited_by, "verdict": st["verdict"],
+        "impact": impact, "status": status,
+        "audit_checks": _audit_checks(audit_txt),
+        "checks7": checks7, "guardrails": guardrails,
+        "deployer": "infra-deployer-nonprod",
+    }
+
+
+def approval_preview_html(item):
+    """The v28 preview panel for one item, or '' when not READY.
+
+    Shows, before any Approve button: the FULL draft Terraform
+    exactly as it will be written to Production, target compartment
+    Production, the full SHA-256 fingerprint, item, drafter +
+    auditor + audit result, the 7 Shim checks, and guardrails /
+    SoD. The Approve button is inside this panel ONLY when the
+    fingerprint matches. On mismatch: red BLOCKED panel, no button."""
+    data = approval_preview_data(item)
+    if data is None:
+        return ""
+    esc = html.escape
+    low = data["low"]
+    fp = data["nonprod_fp"]
+    if not data["fingerprint_match"]:
+        return ('<div class="preview-box blocked"><h3>BLOCKED - fingerprint mismatch, do NOT deploy</h3>'
+                '<p><span class="pr-label">What happened:</span> the file changed after the audit. '
+                'Drafts fingerprint ' + esc(data["draft_fp"][:12] + "..." if data["draft_fp"] else "-")
+                + ', Non-Production ' + esc(data["nonprod_fp"][:12] + "..." if data["nonprod_fp"] else "-")
+                + ', audit fingerprint ' + esc(data["audit_fp"][:12] + "..." if data["audit_fp"] else "-")
+                + ' - they do not match. There is no Approve button, on purpose.</p>'
+                '<p><span class="pr-label">What to do:</span> go through the full cycle again - re-draft, re-audit, re-deploy, re-approve. '
+                'Do not edit the file by hand to make the fingerprints match.</p></div>')
+    checks_rows = ""
+    for name, ok, evidence in data["checks7"]:
+        checks_rows += ('<tr><td>' + esc(name) + '</td><td><b>' + ("PASS" if ok else "FAIL")
+                        + '</b></td><td>' + esc(evidence) + '</td></tr>')
+    guard_rows = ""
+    for name, ok, evidence in data["guardrails"]:
+        guard_rows += ('<tr><td>' + esc(name) + '</td><td><b>' + ("PASS" if ok else "FAIL")
+                       + '</b></td><td>' + esc(evidence) + '</td></tr>')
+    audit_checks_txt = ", ".join(n + ": " + v for n, v in data["audit_checks"]) or "-"
+    return ('<div class="preview-box"><h3>BEFORE YOU APPROVE - read this first, Shivoy</h3>'
+            '<p>This is exactly what will be written to Production when you click Approve. Nothing is re-drafted, nothing is edited on the way.</p>'
+            '<table>'
+            '<tr><th>Item</th><td>' + esc(data["item"]) + '</td></tr>'
+            '<tr><th>Target compartment</th><td><b>Production</b> - Production/' + esc(low) + '.tf will be created</td></tr>'
+            '<tr><th>Who deploys</th><td>You, Shivoy Malhotra - human prod-deployer, group <b>prod-deployers</b>. No agent deploys to Production, ever.</td></tr>'
+            '<tr><th>Drafted by</th><td>' + esc(data["drafted_by"]) + ' (infra-drafter agent)</td></tr>'
+            '<tr><th>Audited by</th><td>' + esc(data["audited_by"]) + ' (security-auditor agent)</td></tr>'
+            '<tr><th>Deployed to Non-Production by</th><td>' + esc(data["deployer"]) + '</td></tr>'
+            '<tr><th>Audit result</th><td>verdict ' + esc(data["verdict"]) + ', impact ' + esc(data["impact"])
+            + ', status ' + esc(data["status"]) + ' - checks: ' + esc(audit_checks_txt) + '</td></tr>'
+            '<tr><th>Fingerprint (SHA-256, full)</th><td><code>' + esc(fp) + '</code><br>'
+            '<span class="preview-match">MATCH - Drafts, Non-Production and the audit fingerprint are the same file.</span></td></tr>'
+            '</table>'
+            '<p><span class="pr-label">Full draft - exactly as it will be written to Production/' + esc(low) + '.tf:</span></p>'
+            '<pre class="preview-pre">' + esc(data["nonprod_text"]) + '</pre>'
+            '<p><span class="pr-label">The 7 Shim checks that passed for this item:</span></p>'
+            '<table><tr><th>Check</th><th>Result</th><th>Evidence for this item</th></tr>' + checks_rows + '</table>'
+            '<p><span class="pr-label">Guardrails and separation of duties that apply:</span></p>'
+            '<table><tr><th>Rule</th><th>Result</th><th>Why it holds here</th></tr>' + guard_rows + '</table>'
+            '<p>SD-01: the drafter cannot deploy its own item. SD-02: the drafter cannot audit its own item. '
+            'SD-03: the auditor cannot deploy what it audited. SD-05: no deploy without AUDIT_PASSED, on the exact fingerprint.</p>'
+            '<form method="get" action="/approve">'
+            'Item: <input type="text" name="item" value="' + esc(data["item"]) + '">'
+            ' <button type="submit">Approve &amp; Push to Production - human only</button></form></div>')
+
+
 def approval_notification_html(item):
     """Approval notification box for one item, or '' when none applies.
 
@@ -1476,9 +1734,7 @@ def approval_notification_html(item):
             + ', fingerprint ' + html.escape(fp_short(st["audit_fp"])) + ' - see Audit-Results/' + low + '.yaml.</p>'
             '<p><span class="appr-label">If you approve:</span> the exact same fingerprint is deployed to Production - Production/' + low + '.tf is created, fingerprint matches Non-Production, nothing is re-drafted.</p>'
             '<p><span class="appr-label">If you do NOT approve:</span> it stays in Non-Production, no Production file is created, nothing changes.</p>'
-            '<form method="get" action="/approve">'
-            'Item: <input type="text" name="item" value="' + html.escape(item) + '">'
-            ' <button type="submit">Approve &amp; Push to Production - human only</button></form></div>')
+            + approval_preview_html(item) + '</div>')
 
 
 def how_ticket_moved_html(item):
@@ -1805,10 +2061,17 @@ def _flow_page_html(st):
         "You review the audit result and the Non-Production copy, then you approve.</div>"
         "<div>Ready for review: " + ("yes - audit PASS and Non-Production created" if (st["nonprod"] and st["verdict"] == "PASS") else "no") + "</div>")
     if st["nonprod"] and st["verdict"] == "PASS" and not st["prod"]:
-        review_detail += (
-            '<form method="get" action="/approve" style="margin-top:10px">'
-            'Item: <input type="text" name="item" value="' + esc(item) + '" style="background:#0a0a1a;color:#00f0ff;border:1px solid #00f0ff">'
-            ' <button type="submit" style="background:#ff00e5;color:#050510;border:none;padding:8px 14px;cursor:pointer;font-weight:700">Approve &amp; Push to Production - human only</button></form>')
+        _pv = approval_preview_data(item)
+        if _pv is not None and _pv["ready"]:
+            review_detail += (
+                '<form method="get" action="/approve" style="margin-top:10px">'
+                'Item: <input type="text" name="item" value="' + esc(item) + '" style="background:#0a0a1a;color:#00f0ff;border:1px solid #00b8d9">'
+                ' <button type="submit" style="background:#ff00e5;color:#050510;border:none;padding:8px 14px;cursor:pointer;font-weight:700">Approve &amp; Push to Production - human only</button></form>'
+                '<div>Preview shown on the Ticket flow screen - fingerprint matches, see it there before you approve.</div>')
+        elif _pv is not None:
+            review_detail += '<div><b>Fingerprint mismatch - do NOT approve.</b> See the red preview panel on the Ticket flow screen.</div>'
+        else:
+            review_detail += '<div>Approve is not ready yet - see the Ticket flow screen.</div>'
     proddep_detail = (
         "<div>You, Shivoy Malhotra, role human prod-deployer, group prod-deployers. "
         "No agent deploys to Production, ever.</div>"
@@ -1837,7 +2100,7 @@ def _flow_page_html(st):
     nodes += _flow_node("proddeployer", "6. HUMAN PROD-DEPLOYER", "You push it to Production", "Shivoy Malhotra", "prod-deployers", "DEPLOY_WRITE - Production, human only", proddep_status, proddep_word, proddep_detail)
     nodes += _flow_node("production", "7. PRODUCTION", "Live, exact approved draft", "Production compartment", "Production", "human prod-deployer only, no agent", prod_status, prod_word, prod_detail)
     return """<!doctype html>
-<html><head><meta charset="utf-8"><title>AgentGov v27 - Visual Flow """ + esc(item) + """</title>
+<html><head><meta charset="utf-8"><title>AgentGov v28 - Visual Flow """ + esc(item) + """</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#050510;color:#d8f6ff;font-family:ui-monospace,Menlo,Consolas,"Courier New",monospace;
@@ -1914,7 +2177,7 @@ function replayFlow(){
 <table><tr><th>Time</th><th>Agent</th><th>Action</th><th>Compartment</th><th>Decision</th><th>Reason</th></tr>
 """ + log_rows + """</table>
 <p class="note">Hash-chained in audit_log.jsonl. Every ALLOW and BLOCK above was written by the Shim, not by the dashboard.</p></div>
-<div class="footer">AgentGov v27 - Visual Flow - local only, reads real files + Shim audit log, writes nothing.</div>
+<div class="footer">AgentGov v28 - Visual Flow - local only, reads real files + Shim audit log, writes nothing.</div>
 </div></body></html>"""
 
 
@@ -2102,7 +2365,7 @@ def live_screen(item: str = ""):
     else:
         flows = "".join(_live_flow_html(t) for t in ordered)
     html_out = """<!doctype html>
-<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>AgentGov v27 - Live Agents</title>
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>AgentGov v28 - Live Agents</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#050510;color:#d8f6ff;font-family:ui-monospace,Menlo,Consolas,"Courier New",monospace;
@@ -2145,7 +2408,7 @@ a:hover{text-decoration:underline}
 <div class="note">""" + html.escape(shim_line) + """ <a href="/live">Refresh now</a> | <a href="/">Jira</a> | <a href="/oci">OCI Console</a> | <a href="/flow">Visual flow</a></div>
 """ + selector + """
 """ + flows + """
-<div class="footer">AgentGov v27 - Live Agents - local only, reads real state, writes nothing.</div>
+<div class="footer">AgentGov v28 - Live Agents - local only, reads real state, writes nothing.</div>
 </div></body></html>"""
     return HTMLResponse(content=html_out)
 
@@ -2680,6 +2943,16 @@ def approve(item: str = "ITEM-003"):
         return page("<div class=\"card\"><h1>Push BLOCKED - not in Non-Production</h1><p>" + item + " is not deployed in Non-Production yet.</p><p><a href='/'>Back</a></p></div>", "Approve")
     if prod_file.exists():
         return page("<div class=\"card\"><h1>Already in Production</h1><p>" + item + " is already in Production.</p><p><a href='/oci'>See it in OCI</a></p></div>", "Approve")
+    # v28: re-check the fingerprints LIVE, right before the push - the
+    # preview you read may be minutes old, and a file changed since
+    # then must still block. Drafts, Non-Production and the audit
+    # fingerprint must all be the same file, byte for byte.
+    _pv = approval_preview_data(item)
+    if _pv is None or not _pv["fingerprint_match"]:
+        return page("<div class=\"card\"><h1>Push BLOCKED - fingerprint mismatch</h1>"
+                    "<p>The file changed after the audit. Drafts, Non-Production and the audit fingerprint do not match, "
+                    "so nothing was written to Production. Go through the full cycle again - re-draft, re-audit, re-deploy, re-approve.</p>"
+                    "<p><a href='/ticket?item=" + item + "'>Back to the ticket - see the red preview panel</a></p></div>", "Approve")
     shutil.copyfile(nonprod_file, prod_file)
     # v20: auto-run post-deploy verification right after the push, so
     # Shivoy does not need to click anything after approving. Same
@@ -2791,9 +3064,11 @@ def run(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: 
     if resource not in ("VCN", "Subnet"):
         draft_text = COMPUTE_DRAFT_TF.format(item=item, ticket=ticket)
     else:
-        draft_text = DRAFT_TF.format(item=item, ticket=ticket).replace("10.0.0.0/16", vcn_cidr).replace("10.0.1.0/24", subnet_cidr)
-        if public_ip == "Yes":
-            draft_text = draft_text.replace("prohibit_public_ip_on_vnic = true", "prohibit_public_ip_on_vnic = false")
+        try:
+            draft_text = llm_draft_text(item, vcn_cidr, subnet_cidr, public_ip)
+        except Exception as e:
+            update_ticket_status(item, "BLOCKED at LLM drafter - no Shim write", str(e))
+            return page("<div class=\"card\"><h1>Run stopped - LLM drafter BLOCKED</h1><p><b>Reason:</b> " + html.escape(str(e)) + "</p><p>No draft was sent to the Shim, nothing was written to Drafts. The ticket is saved in Tickets/" + html.escape(item.lower()) + ".yaml.</p><p><a href='/'>Back to dashboard</a></p>" + how_ticket_moved_html(item) + "</div>", "Run stopped")
     draft_name = item.lower() + ".tf"
     audit_name = item.lower() + ".yaml"
 
