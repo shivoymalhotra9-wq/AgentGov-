@@ -250,6 +250,11 @@ def fingerprint_check(action, compartment, item, fingerprint):
         return "BLOCK - no fingerprint - deploy must present the approved draft fingerprint: " + item, expected
     if str(fingerprint).strip().lower() != expected.lower():
         return "BLOCK - fingerprint mismatch - draft changed after audit: " + item, expected
+    approved = item_history(item).get("approved_fingerprint")
+    if not approved:
+        return "BLOCK - SD-05 no audited fingerprint on record: " + item, expected
+    if str(approved).strip().lower() != expected.lower():
+        return "BLOCK - SD-05 draft does not match audited fingerprint - draft changed after audit: " + item, expected
     return None, expected
 
 
@@ -271,11 +276,17 @@ def validate_draft_content(content, item):
             return "BLOCK - compute resource not allowed in draft: " + rtype + " in " + item
         if rtype not in ALLOWED_DRAFT_RESOURCES:
             return "BLOCK - resource type not allowed in draft: " + rtype + " in " + item
+    if "oci_core_vcn" not in found:
+        return "BLOCK - draft must contain an oci_core_vcn block: " + item
+    if "oci_core_subnet" not in found:
+        return "BLOCK - draft must contain an oci_core_subnet block: " + item
     for cidr in CIDR_RE.findall(text):
         if not str(cidr).strip().startswith("10."):
             return "BLOCK - CIDR must start with 10.: " + str(cidr) + " in " + item
     if PUBLIC_IP_FALSE_RE.search(text):
         return "BLOCK - public IP not allowed: prohibit_public_ip_on_vnic = false in " + item
+    if not re.search(r"prohibit_public_ip_on_vnic\s*=\s*true", text, re.IGNORECASE):
+        return "BLOCK - subnet must set prohibit_public_ip_on_vnic = true in " + item
     if "0.0.0.0/0" in text:
         return "BLOCK - public ingress not allowed: 0.0.0.0/0 in " + item
     return None

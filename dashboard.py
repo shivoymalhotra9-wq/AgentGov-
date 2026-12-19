@@ -3056,6 +3056,17 @@ def run(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: 
     drafter = agent_by_id(agents, "infra-drafter")
     auditor = agent_by_id(agents, "security-auditor")
     deployer = agent_by_id(agents, "infra-deployer-nonprod")
+    # --- Shim gate: fail closed before any write. The ticket record
+    # is already saved, so a Shim-down run still leaves a visible ticket.
+    try:
+        _status, health = shim_call("GET", "/health")
+    except ShimNotRunning:
+        update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim not running on http://127.0.0.1:8000")
+        return shim_not_running_page()
+    if health.get("version") != 6:
+        update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim version is not 6")
+        return shim_not_running_page()
+
     # Draft content reflects the ticket as given, so the Shim can
     # judge it: a compute ticket produces a compute draft (Shim
     # BLOCKs it), a public-IP ticket produces prohibit_public_ip =
@@ -3071,17 +3082,6 @@ def run(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: 
             return page("<div class=\"card\"><h1>Run stopped - LLM drafter BLOCKED</h1><p><b>Reason:</b> " + html.escape(str(e)) + "</p><p>No draft was sent to the Shim, nothing was written to Drafts. The ticket is saved in Tickets/" + html.escape(item.lower()) + ".yaml.</p><p><a href='/'>Back to dashboard</a></p>" + how_ticket_moved_html(item) + "</div>", "Run stopped")
     draft_name = item.lower() + ".tf"
     audit_name = item.lower() + ".yaml"
-
-    # --- Shim gate: fail closed before any write. The ticket record
-    # is already saved, so a Shim-down run still leaves a visible ticket.
-    try:
-        _status, health = shim_call("GET", "/health")
-    except ShimNotRunning:
-        update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim not running on http://127.0.0.1:8000")
-        return shim_not_running_page()
-    if health.get("version") != 6:
-        update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim version is not 6")
-        return shim_not_running_page()
 
     # --- Step 1: draft, via Shim POST /write-draft, ALWAYS as
     # infra-drafter. There is no assignee choice: infra-drafter drafts
