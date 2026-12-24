@@ -4,7 +4,7 @@ AI agents should not draft, check, and ship their own work.
 
 AgentGov treats every agent as an identity — with an owner, a group, and limited access. The agent that drafts a change never audits it, and never deploys it. Production is human-only.
 
-> **Status:** Working local proof. Dashboard LLM wiring live 15 Dec 2026 (ITEM-001, commit `dd0f776`). No real cloud, no production use, nothing applied to OCI. "Production" is a local folder.
+> **Status:** Working local proof. Dashboard LLM wiring live 15 Dec 2026 (ITEM-001, commit `dd0f776`); Shim hardening live 19 Dec 2026 (commit `bd7f9e8`); mini-IVIP visibility live 24 Dec 2026 (commit `7c628f3`). No real cloud, no production use, nothing applied to OCI. "Production" is a local folder.
 
 Repo: https://github.com/shivoymalhotra9-wq/AgentGov- · Licence: MIT · Portfolio: https://shivoy-portfolio.vercel.app
 
@@ -37,7 +37,7 @@ flowchart TB
     NonProd -. "human preview + approve<br/>exact fingerprint" .-> Prod
 ```
 
-1. A human creates a ticket. An agent never creates its own.
+1. A human creates a ticket. An agent never creates its own. Before drafting, dashboard checks Shim alive (`GET /health`) and fails closed — gate confirmed before model called.
 2. For a VCN/subnet ticket, the dashboard builds a strict prompt from structured fields only — item, VCN CIDR, subnet CIDR. No free-text description, no token reaches the model.
 3. The local LLM proposes Terraform text. It decides nothing, writes nothing.
 4. Fixed code cleans the text with an allowlist (only permitted VCN/subnet attributes survive) and validates exact ticket CIDRs. Failure stops the run — no silent fallback.
@@ -57,7 +57,7 @@ In order, first fail = BLOCK:
 3. Registry — agent exists and is `active`
 4. Token — RS256 signature, expiry, issuer, and claims match the registry
 5. Separation of duties + history — the drafter cannot audit or deploy its own item; no deploy without `AUDIT_PASSED`
-6. Fingerprint — deploy must present the current draft fingerprint
+6. Fingerprint — deploy must present fingerprint matching current draft and audited fingerprint; draft changed after audit BLOCKED (SD-05)
 7. Policy — a policy line must allow it, otherwise denied
 
 ## Who can do what
@@ -76,8 +76,10 @@ In order, first fail = BLOCK:
 - Shim v6 — 7 checks, hash-chained audit log, writes agent files only on ALLOW
 - Drafter v2 — local Ollama / Llama 3.2, temperature 0, allowlist only, exact-CIDR validation, no RAG
 - Dashboard — ticket flow, wired LLM Run for VCN/subnet tickets, approval preview with live fingerprint re-check
+- Shim hardening (19 Dec 2026) — audited-fingerprint check at deploy, drafter-strength validation (VCN + subnet blocks, `prohibit_public_ip_on_vnic = true` required), health check before LLM
+- Mini-IVIP (24 Dec 2026) — read-only identity visibility at `/ivip` and `python3 ivip.py`: architecture, agent/human effective access, ticket dropdown story, ticket/draft/audit content, journey fingerprints with click-to-copy, timeline, risk flags, hash-chain replay. IVIP reads, Shim enforces; no writes, no tokens
 
-**Proof:** ITEM-001 wired dashboard run, 15 Dec 2026 — LLM draft, audit PASS / LOW / `AUDIT_PASSED`, agent BLOCKED from Production, human approved, fingerprint `99936435…` identical in Drafts, Non-Production and Production · ITEM-022 live LLM draft allowed by the Shim (`25eaf65f…`) · forged and expired tokens BLOCKED
+**Proof:** ITEM-001 wired dashboard run, 15 Dec 2026 — LLM draft, audit PASS / LOW / `AUDIT_PASSED`, agent BLOCKED from Production, human approved, fingerprint `99936435…` identical in Drafts, Non-Production and Production · ITEM-022 live LLM draft allowed by the Shim (`25eaf65f…`) · forged and expired tokens BLOCKED · 19 Dec hardening: tampered-after-audit draft `db040200…` BLOCKED, subnet-only draft BLOCKED, clean ITEM-001 VERIFIED `99936435…` · 24 Dec mini-IVIP: chain VALID, fingerprints ALL SAME, risk flags incl Production attempt/tamper/invalid draft/known gap
 
 ## Run it
 
@@ -87,25 +89,24 @@ python3 -m uvicorn shim:app --port 8000
 python3 -m uvicorn dashboard:app --port 8001
 ```
 
-Then open http://127.0.0.1:8001, create a private VCN ticket, run it, preview, and approve. Requires local Ollama with `llama3.2` pulled. Nothing here creates real cloud resources.
+Then open http://127.0.0.1:8001, create a private VCN ticket, run it, preview, and approve. Open http://127.0.0.1:8001/ivip for identity visibility, or run `python3 ivip.py`. Requires local Ollama with `llama3.2` pulled. Nothing here creates real cloud resources.
 
 ## Known gaps
 
 Stated plainly, because they are the next work:
 
 - The human Production push is a dashboard direct copy — it does not go through the Shim or the audit log yet, and `/approve` has no real human sign-in yet. The Shim is the sole gate for **agent** writes.
-- Shim `/deploy` checks the presented fingerprint against the current draft, not yet against the audited fingerprint; the exact audited fingerprint is enforced at approval preview, `/approve`, and post-deploy verification.
-- Shim draft validation is weaker than drafter validation (no both-blocks rule, no ticket-CIDR comparison — the Shim never reads the ticket).
 - One person holds all human roles and owns all three agents in this proof; separation is by identity and role, not by owner.
 - No real OCI, no Entra ID / Okta / SAML / LDAP, no compliance claim.
 
 ## Next
 
-1. Shim hardening — audited-fingerprint check at deploy, validation parity, health check before the LLM call
-2. Mini-IVIP — read-only visibility: effective access map, activity timeline, risk flags, item journey, hash-chain replay
-3. Credential Broker — local encrypted vault, agent sees results, never raw credentials
-4. RAG, auditor-side only — explains verdicts, never decides them
-5. Attack Lab — red-team tests, last
+1. Shim ticket-intent verification — frozen ticket intent hash, Shim exact CIDR/public-IP check
+2. Playbook Governance — identity bound to approved playbook version/hash/tools, Shim enforces
+3. Proposal Cache (G-06) — cache proposals, never approvals; hit still validation, Shim, audit, human
+4. Credential Broker — local encrypted vault, agent sees results, never raw credentials
+5. RAG, auditor-side only — explains verdicts, never decides them
+6. Attack Lab — red-team tests, last
 
 ## About
 
