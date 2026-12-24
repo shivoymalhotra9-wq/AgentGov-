@@ -2428,6 +2428,146 @@ def architect_screen(item: str = ""):
     return page(body, "Architecture removed")
 
 
+
+@app.get("/ivip", response_class=HTMLResponse)
+def ivip_screen(item: str = ""):
+    """Mini-IVIP executive dashboard: architecture + ticket story. Read-only."""
+    import json, html, hashlib, os, glob, datetime
+    import yaml
+    agents = yaml.safe_load(open("agents.yaml"))["agents"]
+    humans = yaml.safe_load(open("humans.yaml"))["humans"]
+    policies = []
+    for line in open("policies.oci"):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            x = line.split()
+            policies.append({"group": x[2], "verb": x[4], "resource": x[5], "compartment": x[8]})
+    events = []
+    if os.path.exists("audit_log.jsonl"):
+        events = [json.loads(l) for l in open("audit_log.jsonl") if l.strip()]
+    def read(path):
+        return open(path).read() if os.path.exists(path) else ""
+    def fp(path):
+        return hashlib.sha256(open(path, "rb").read()).hexdigest() if os.path.exists(path) else ""
+    items = set()
+    for pat in ["Tickets/*.yaml", "Drafts/*.tf", "Audit-Results/*.yaml"]:
+        for f in glob.glob(pat):
+            items.add(os.path.splitext(os.path.basename(f))[0].upper())
+    # dropdown only real tickets/drafts, log-only test items excluded
+    data = {}
+    for it in sorted(items):
+        low = it.lower()
+        ev = [e for e in events if (e.get("item") or "").upper() == it]
+        flags = []
+        for e in ev:
+            r = (e.get("reason") or "").lower()
+            if e.get("decision") == "BLOCK" and "holds no policy" in r:
+                flags.append("Production/policy attempt BLOCKED: " + e.get("agent_id", ""))
+            if "sd-05" in r:
+                flags.append("Fingerprint tamper BLOCKED (SD-05)")
+            if "must contain" in r:
+                flags.append("Invalid draft BLOCKED (C-2)")
+            if "expired" in r or "signature" in r:
+                flags.append("Token attack BLOCKED: " + e.get("agent_id", ""))
+        if os.path.exists(f"Production/{low}.tf"):
+            flags.append("KNOWN GAP: human Production push not in Shim audit log")
+        data[it] = {
+            "ticket": read(f"Tickets/{low}.yaml"),
+            "draft": read(f"Drafts/{low}.tf"),
+            "audit": read(f"Audit-Results/{low}.yaml"),
+            "fps": {c: fp(f"{c}/{low}.tf") for c in ["Drafts", "Non-Production", "Production"]},
+            "events": [{"ts": datetime.datetime.fromtimestamp(e["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                        "agent": e.get("agent_id", ""), "decision": e.get("decision", ""),
+                        "reason": e.get("reason", "")} for e in ev],
+            "flags": flags,
+        }
+    body = """<style>
+    .ivip-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+    .chip{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700}
+    .allow,.ok{background:#dcfce7;color:#166534}.block,.prod{background:#fee2e2;color:#991b1b}
+    .step{display:inline-block;padding:8px 12px;border:1px solid #cbd5e1;border-radius:8px;margin:4px;vertical-align:top}
+    pre{white-space:pre-wrap;word-break:break-word}
+    </style>
+    <div class="card"><h1>Mini-IVIP - Identity Visibility</h1>
+    <p class="note">Read-only. IVIP reads, Shim enforces. Model proposes, policy decides, human approves Production.</p>
+    <p><a href="/">Jira</a> | <a href="/iam">IAM</a> | <a href="/live">Live agents</a></p></div>
+    <div class="card"><h2>Architecture - how agents talk</h2>
+    <p style="line-height:2.2">
+    <span class="step"><b>Ticket</b><br>human request</span> &#8594;
+    <span class="step"><b>Dashboard + Llama</b><br>proposal only, no token</span> &#8594;
+    <span class="step"><b>Shim Gate</b><br>5-min token, policy, SoD, fingerprint</span> &#8594;
+    <span class="step"><b>Drafts</b><br>infra-drafter writes</span> &#8594;
+    <span class="step"><b>Audit-Results</b><br>security-auditor verdict</span> &#8594;
+    <span class="step"><b>Non-Production</b><br>infra-deployer, audited fingerprint only</span> &#8594;
+    <span class="step"><b>Human Approve</b><br>Shivoy</span> &#8594;
+    <span class="step"><b>Production</b><br>human only</span></p>
+    <p><span class="chip prod">No agent Production</span> <span class="chip ok">Agents never talk directly - Shim is the only door</span></p></div>
+    <div class="ivip-grid">"""
+    for a in agents:
+        body += f'<div class="card"><h2>{html.escape(a["id"])}</h2><p><b>Group:</b> {html.escape(a["group"])}<br><b>Capability:</b> {html.escape(a["capability"])}<br><b>Owner:</b> {html.escape(str(a.get("owner","")))}<br><b>Status:</b> {html.escape(a["status"])}<br><b>Risk:</b> {html.escape(str(a.get("risk_tier","")))}</p>'
+        for pol in policies:
+            if pol["group"] == a["group"]:
+                body += f'<p><span class="chip ok">{pol["verb"]}</span> {pol["resource"]} in <b>{pol["compartment"]}</b></p>'
+        body += '<p><span class="chip prod">Production BLOCK</span></p></div>'
+    body += '<div class="card"><h2>Human - Shivoy Malhotra</h2>'
+    for h in humans:
+        for r in h["roles"]:
+            body += f'<p><b>{html.escape(r["role"])}</b> | {html.escape(r["group"])} | {html.escape(r["capability"])}</p>'
+    body += '<p><span class="chip ok">prod-deployers manage Production</span></p></div></div>'
+    sel = item.upper() if item.upper() in data else (sorted(data)[0] if data else "")
+    opts = "".join(f'<option value="{i}"{" selected" if i==sel else ""}>{i}</option>' for i in sorted(data))
+    d = data.get(sel, {"ticket":"","draft":"","audit":"","fps":{},"events":[],"flags":[]})
+    body += f'<div class="card"><h2>Ticket Story</h2><form method="get" action="/ivip"><p><b>Select ticket:</b> <select name="item">{opts}</select> <button type="submit">View ticket</button></p></form>'
+    body += f'<h3>{html.escape(sel)} journey</h3><p>'
+    for c in ["Drafts","Non-Production","Production"]:
+        f = d["fps"].get(c,"")
+        body += f'<span class="step"><b>{c}</b><br>{html.escape(f[:16])+"..." if f else "missing"}'
+        if f:
+            body += f'<br><small title="{f}" onclick="navigator.clipboard.writeText(&#39;{f}&#39;);this.textContent=&#39;copied&#39;">click copy full fingerprint</small>'
+        body += '</span> &#8594; '
+    present=[v for v in d["fps"].values() if v]
+    body += '</p><p><b>Fingerprints:</b> ' + ('<span class="chip ok">ALL SAME</span>' if present and len(set(present))==1 else '<span class="chip block">MISMATCH / INCOMPLETE</span>') + '</p>'
+    body += '<h3>Ticket content</h3><pre>'+html.escape(d["ticket"] or "no ticket file")+'</pre>'
+    body += '<h3>Draft Terraform</h3><pre>'+html.escape(d["draft"] or "no draft")+'</pre>'
+    body += '<h3>Audit result</h3><pre>'+html.escape(d["audit"] or "no audit")+'</pre>'
+    body += '<h3>Timeline</h3>'
+    for e in d["events"]:
+        body += f'<p>{html.escape(e["ts"])} <b>{html.escape(e["agent"])}</b> <span class="chip {"allow" if e["decision"]=="ALLOW" else "block"}">{html.escape(e["decision"])}</span><br><span class="note">{html.escape(e["reason"])}</span></p>'
+    if not d["events"]: body += '<p>No Shim events.</p>'
+    body += '<h3>Risk flags</h3>'
+    for fl in d["flags"]: body += '<p><span class="chip block">FLAG</span> '+html.escape(fl)+'</p>'
+    if not d["flags"]: body += '<p><span class="chip ok">No flags</span></p>'
+    body += '</div>'
+    if False:
+        body += "<script>const DATA = " + json.dumps(data) + """;
+    function esc(s){const d=document.createElement('div');d.textContent=s||'';return d.innerHTML;}
+    function showTicket(item){
+      const d = DATA[item]; if(!d) return;
+      let h = '<h3>' + esc(item) + ' journey</h3><p>';
+      for(const c of ['Drafts','Non-Production','Production']){
+        const f = d.fps[c];
+        h += '<span class="step"><b>' + c + '</b><br>' + (f ? esc(f.slice(0,16)) + '...<br><small title="' + esc(f) + '" onclick="navigator.clipboard.writeText(\'' + f + '\');this.textContent=\'copied\'">click copy full fingerprint</small>' : 'missing') + '</span> &#8594; ';
+      }
+      const present = Object.values(d.fps).filter(Boolean);
+      h += '</p><p><b>Fingerprints:</b> ' + (present.length && new Set(present).size===1 ? '<span class="chip ok">ALL SAME</span>' : '<span class="chip block">MISMATCH / INCOMPLETE</span>') + '</p>';
+      h += '<h3>Ticket content</h3><pre>' + esc(d.ticket || 'no ticket file') + '</pre>';
+      h += '<h3>Draft Terraform</h3><pre>' + esc(d.draft || 'no draft') + '</pre>';
+      h += '<h3>Audit result</h3><pre>' + esc(d.audit || 'no audit') + '</pre>';
+      h += '<h3>Timeline</h3>';
+      for(const e of d.events){
+        h += '<p>' + esc(e.ts) + ' <b>' + esc(e.agent) + '</b> <span class="chip ' + (e.decision==='ALLOW'?'allow':'block') + '">' + esc(e.decision) + '</span><br><span class="note">' + esc(e.reason) + '</span></p>';
+      }
+      if(!d.events.length) h += '<p>No Shim events.</p>';
+      h += '<h3>Risk flags</h3>';
+      for(const f of d.flags) h += '<p><span class="chip block">FLAG</span> ' + esc(f) + '</p>';
+      if(!d.flags.length) h += '<p><span class="chip ok">No flags</span></p>';
+      document.getElementById('story').innerHTML = h;
+    }
+    const first = document.getElementById('ticketSel').value;
+    if(first) showTicket(first);
+    </script>"""
+    return page(body, "Mini-IVIP")
+
 @app.get("/iam", response_class=HTMLResponse)
 def iam_screen():
     """IAM landing page: 4 cards linking to the 4 separate IAM screens.
