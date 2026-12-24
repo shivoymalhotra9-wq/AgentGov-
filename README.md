@@ -28,6 +28,7 @@ flowchart TB
     Audit["Audit-Results"]
     NonProd["Non-Production"]
     Prod["Production — human only"]
+    IVIP["Mini-IVIP — read-only visibility<br/>architecture, effective access<br/>ticket story, timeline, flags"]
 
     Human --> Dashboard --> LLM --> Clean --> Shim
     Shim --> Drafts
@@ -35,6 +36,11 @@ flowchart TB
     Shim --> NonProd
     Shim --> Log
     NonProd -. "human preview + approve<br/>exact fingerprint" .-> Prod
+    Log -. reads .-> IVIP
+    Drafts -. reads .-> IVIP
+    Audit -. reads .-> IVIP
+    NonProd -. reads .-> IVIP
+    Prod -. reads .-> IVIP
 ```
 
 1. A human creates a ticket. An agent never creates its own. Before drafting, dashboard checks Shim alive (`GET /health`) and fails closed — gate confirmed before model called.
