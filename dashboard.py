@@ -259,7 +259,9 @@ v9 changes over v8 (same two complete screens, same logic, only look + navigatio
 import hashlib
 import html
 import json
+import hmac
 import re
+import secrets
 import shutil
 import time
 import urllib.error
@@ -268,12 +270,42 @@ from pathlib import Path
 
 import jwt
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from drafter import build_prompt, call_ollama, clean_draft, validate_draft_content
 
 BASE = Path(__file__).parent
 SHIM_BASE = "http://127.0.0.1:8000"
+
+CSRF_TOKEN = secrets.token_urlsafe(32)
+
+
+def csrf_field():
+    return '<input type="hidden" name="csrf_token" value="' + CSRF_TOKEN + '">'
+
+
+def valid_csrf(request, csrf_token):
+    if not hmac.compare_digest(csrf_token or "", CSRF_TOKEN):
+        return False
+    origin = request.headers.get("origin", "")
+    if origin and origin not in ("http://127.0.0.1:8001", "http://localhost:8001"):
+        return False
+    referer = request.headers.get("referer", "")
+    if referer and not (
+        referer.startswith("http://127.0.0.1:8001/")
+        or referer.startswith("http://localhost:8001/")
+    ):
+        return False
+    return True
+
+
+def csrf_blocked_page():
+    return page(
+        "<div class='card'><h1>BLOCKED - CSRF check failed</h1>"
+        "<p>Open the dashboard and use its button. Direct links cannot change files.</p>"
+        "<p><a href='/'>Back to dashboard</a></p></div>",
+        "Blocked",
+    )
 
 
 class ShimNotRunning(Exception):
@@ -955,7 +987,7 @@ def home(item: str = "", created: str = ""):
 <p class="note">Create a ticket. That is it - Create only creates. Jira records it and assigns it to an agent - the workflow always starts with infra-drafter drafting, then security-auditor auditing, then infra-deployer-nonprod deploying - but nothing runs until you run it from the Ticket flow screen. <a href="/tickets">Tickets in system</a> lists every ticket; <a href="/oci">OCI Console</a> is where you see it created.</p>
 <p><a href="/tickets">Tickets in system</a> | <a href="/oci">OCI Console</a> | <a href="/iam">IAM</a> | <a href="/networking">Networking</a> | <a href="/flow">Visual flow - cyberpunk</a> | <a href="/live">Live agents - where agents are running</a></p></div>
 <div class="card"><h2>Create ticket</h2>
-<form method="get" action="/create">
+<form method="post" action="/create">""" + csrf_field() + """
 Item: <input type="text" name="item" value="ITEM-003">
 Title: <input type="text" name="ticket" value="Create a private VCN">
 Requester: <input type="text" name="requester" value="Shivoy Malhotra">
@@ -973,8 +1005,10 @@ Public IP: <select name="public_ip"><option>No</option><option>Yes</option></sel
     return page(body, "Jira - Create ticket")
 
 
-@app.get("/create", response_class=HTMLResponse)
-def create_ticket(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: str = "VCN", target: str = "Non-Production", vcn_cidr: str = "10.0.0.0/16", subnet_cidr: str = "10.0.1.0/24", public_ip: str = "No", requester: str = "Shivoy Malhotra", priority: str = "Low"):
+@app.post("/create", response_class=HTMLResponse)
+def create_ticket(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create a private VCN"), item: str = Form("ITEM-003"), resource: str = Form("VCN"), target: str = Form("Non-Production"), vcn_cidr: str = Form("10.0.0.0/16"), subnet_cidr: str = Form("10.0.1.0/24"), public_ip: str = Form("No"), requester: str = Form("Shivoy Malhotra"), priority: str = Form("Low")):
+    if not valid_csrf(request, csrf_token):
+        return csrf_blocked_page()
     """v25 Create ticket - JUST create, that is it. Saves the ticket
     record to Tickets/<item>.yaml with status "Created - not run yet".
     Makes NO Shim call, writes NO draft, NO audit, NO deploy, runs
@@ -1072,8 +1106,8 @@ def ticket_screen(item: str = "", name: str = ""):
         _not_run = "Not run yet - click Assign to agent and run below." if str(rec.get("status") or "") == "Created - not run yet" else ""
         body += ('<div class="card"><h2>Run this ticket</h2>'
                  + ('<p><b>' + html.escape(_not_run) + '</b></p>' if _not_run else '')
-                 + '<form method="get" action="/run">'
-                 '<input type="hidden" name="item" value="' + html.escape(item) + '">'
+                 + '<form method="post" action="/run">' + csrf_field()
+                 + '<input type="hidden" name="item" value="' + html.escape(item) + '">'
                  '<input type="hidden" name="ticket" value="' + html.escape(title) + '">'
                  '<input type="hidden" name="resource" value="' + html.escape(resource) + '">'
                  '<input type="hidden" name="target" value="' + html.escape(target_rec) + '">'
@@ -1690,8 +1724,8 @@ def approval_preview_html(item):
             '<table><tr><th>Rule</th><th>Result</th><th>Why it holds here</th></tr>' + guard_rows + '</table>'
             '<p>SD-01: the drafter cannot deploy its own item. SD-02: the drafter cannot audit its own item. '
             'SD-03: the auditor cannot deploy what it audited. SD-05: no deploy without AUDIT_PASSED, on the exact fingerprint.</p>'
-            '<form method="get" action="/approve">'
-            'Item: <input type="text" name="item" value="' + esc(data["item"]) + '">'
+            '<form method="post" action="/approve">' + csrf_field()
+            + 'Item: <input type="text" name="item" value="' + esc(data["item"]) + '">'
             ' <button type="submit">Approve &amp; Push to Production - human only</button></form></div>')
 
 
@@ -1840,7 +1874,7 @@ def how_ticket_moved_html(item):
                 look = nofile
         elif s["num"] == 8:
             if st["prod"]:
-                look = ('<div><a class="bx-look" href="/verify?item=' + item + '">Run verification</a>'
+                look = ('<div><form method="post" action="/verify" style="display:inline">' + csrf_field() + '<input type="hidden" name="item" value="' + html.escape(item) + '"><button type="submit" class="bx-look">Run verification</button></form>'
                         '<span class="bx-nofile">Verification run by security-auditor (read-only verifier), result recorded in the ticket record.</span></div>')
             else:
                 look = '<div class="bx-nofile">No Production file yet - nothing to verify</div>'
@@ -2083,8 +2117,8 @@ def _flow_page_html(st):
         _pv = approval_preview_data(item)
         if _pv is not None and _pv["ready"]:
             review_detail += (
-                '<form method="get" action="/approve" style="margin-top:10px">'
-                'Item: <input type="text" name="item" value="' + esc(item) + '" style="background:#0a0a1a;color:#00f0ff;border:1px solid #00b8d9">'
+                '<form method="post" action="/approve" style="margin-top:10px">' + csrf_field()
+                + 'Item: <input type="text" name="item" value="' + esc(item) + '" style="background:#0a0a1a;color:#00f0ff;border:1px solid #00b8d9">'
                 ' <button type="submit" style="background:#ff00e5;color:#050510;border:none;padding:8px 14px;cursor:pointer;font-weight:700">Approve &amp; Push to Production - human only</button></form>'
                 '<div>Preview shown on the Ticket flow screen - fingerprint matches, see it there before you approve.</div>')
         elif _pv is not None:
@@ -3090,8 +3124,10 @@ def vcn_screen(item: str = "", name: str = ""):
     return page(body, "VCN: " + low.upper())
 
 
-@app.get("/approve", response_class=HTMLResponse)
-def approve(item: str = "ITEM-003"):
+@app.post("/approve", response_class=HTMLResponse)
+def approve(request: Request, csrf_token: str = Form(""), item: str = Form("ITEM-003")):
+    if not valid_csrf(request, csrf_token):
+        return csrf_blocked_page()
     item = (item or "").strip().upper() or "ITEM-003"
     if not valid_item_id(item):
         return page("<div class='card'><h1>Push BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Approve")
@@ -3142,8 +3178,10 @@ def approve(item: str = "ITEM-003"):
     return page(body, "Pushed to Production")
 
 
-@app.get("/verify", response_class=HTMLResponse)
-def verify(item: str = "ITEM-003"):
+@app.post("/verify", response_class=HTMLResponse)
+def verify(request: Request, csrf_token: str = Form(""), item: str = Form("ITEM-003")):
+    if not valid_csrf(request, csrf_token):
+        return csrf_blocked_page()
     """v20: automated post-deploy verification, GET /verify?item=ITEM-xxx.
     Runs security-auditor in READ-ONLY verifier mode: reads the Drafts,
     Non-Production, Production and Audit-Results files, computes SHA256
@@ -3193,8 +3231,10 @@ def verify(item: str = "ITEM-003"):
     return page(body, "Verification - " + item)
 
 
-@app.get("/run", response_class=HTMLResponse)
-def run(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: str = "VCN", target: str = "Non-Production", vcn_cidr: str = "10.0.0.0/16", subnet_cidr: str = "10.0.1.0/24", public_ip: str = "No", requester: str = "Shivoy Malhotra", priority: str = "Low"):
+@app.post("/run", response_class=HTMLResponse)
+def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create a private VCN"), item: str = Form("ITEM-003"), resource: str = Form("VCN"), target: str = Form("Non-Production"), vcn_cidr: str = Form("10.0.0.0/16"), subnet_cidr: str = Form("10.0.1.0/24"), public_ip: str = Form("No"), requester: str = Form("Shivoy Malhotra"), priority: str = Form("Low")):
+    if not valid_csrf(request, csrf_token):
+        return csrf_blocked_page()
     """v15: Jira is just a ticketing tool. It FIRST saves a ticket
     record to Tickets/<item>.yaml, so the ticket is visible even if
     it blocks, then hands it to the fixed workflow: ALWAYS
