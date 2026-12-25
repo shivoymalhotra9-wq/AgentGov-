@@ -148,6 +148,7 @@ class WriteAuditRequest(BaseModel):
     verdict: str = ""
     impact: str = ""
     checks: dict = {}
+    fingerprint: str = ""
     token: str = ""
 
 
@@ -758,6 +759,25 @@ def write_audit(req: WriteAuditRequest):
             "written_fingerprint": None,
             "history": hist,
         }
+    presented_fp = str(req.fingerprint or "").strip().lower()
+    if not presented_fp or presented_fp != draft_fp.lower():
+        block_reason = "BLOCK - SD-05 auditor fingerprint does not match current draft: " + req.item
+        audit_log_append(
+            req.agent_id, "write", "Audit-Results", req.item,
+            "BLOCK", block_reason, presented_fp or None, draft_fp,
+        )
+        return {
+            "agent_id": req.agent_id,
+            "action": "write",
+            "compartment": "Audit-Results",
+            "item": req.item,
+            "allow": False,
+            "decision": "BLOCK",
+            "reason": block_reason,
+            "written": False,
+            "written_fingerprint": None,
+            "history": hist,
+        }
     verdict = str(req.verdict or "").strip().upper()
     impact = str(req.impact or "").strip().upper()
     if verdict not in ("PASS", "FAIL"):
@@ -813,7 +833,7 @@ def write_audit(req: WriteAuditRequest):
     # G-04: log first, fail the write if the log fails.
     ok, log_result = audit_log_append(
         req.agent_id, "write", "Audit-Results", req.item,
-        "ALLOW", reason, None, draft_fp,
+        "ALLOW", reason, presented_fp, draft_fp,
     )
     if not ok:
         return {

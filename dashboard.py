@@ -3317,7 +3317,10 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
 
     # --- Step 2: audit. Deterministic checks run locally (no LLM decides),
     # then the verdict is written via Shim POST /write-audit. ---
-    checks, passed = audit_draft_checks(draft_text, vcn_cidr, subnet_cidr, public_ip)
+    draft_file = safe_item_path("Drafts", item, ".tf")
+    audited_text = draft_file.read_text(encoding="utf-8")
+    audited_fingerprint = hashlib.sha256(draft_file.read_bytes()).hexdigest()
+    checks, passed = audit_draft_checks(audited_text, vcn_cidr, subnet_cidr, public_ip)
     verdict = "PASS" if passed else "FAIL"
     impact = "LOW" if passed else "HIGH"
     try:
@@ -3325,7 +3328,8 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
         _s, audit_resp = shim_call("POST", "/write-audit", {
             "agent_id": "security-auditor", "item": item,
             "verdict": verdict, "impact": impact,
-            "checks": checks, "token": auditor_token,
+            "checks": checks, "fingerprint": audited_fingerprint,
+            "token": auditor_token,
         })
     except ShimNotRunning:
         return shim_not_running_page()
