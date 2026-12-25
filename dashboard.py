@@ -800,6 +800,24 @@ def audit_draft_checks(draft_text, vcn_cidr="10.0.0.0/16", subnet_cidr="10.0.1.0
     return checks, all(checks.values())
 
 
+
+def ticket_intent(item, resource, target, vcn_cidr, subnet_cidr, public_ip):
+    return {
+        "item": str(item or "").strip().upper(),
+        "resource": str(resource or "").strip(),
+        "target": str(target or "").strip(),
+        "vcn_cidr": str(vcn_cidr or "").strip(),
+        "subnet_cidr": str(subnet_cidr or "").strip(),
+        "public_ip": str(public_ip or "").strip(),
+    }
+
+
+def ticket_intent_hash(item, resource, target, vcn_cidr, subnet_cidr, public_ip):
+    intent = ticket_intent(item, resource, target, vcn_cidr, subnet_cidr, public_ip)
+    payload = json.dumps(intent, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def record_ticket(item, title, resource, target, vcn_cidr, subnet_cidr, public_ip, assignee="infra-drafter", requester="Shivoy Malhotra", priority="Low"):
     """Jira is a ticketing tool only. It records the ticket fields as
     given, SAVES a ticket record to Tickets/<item>.yaml so the ticket
@@ -810,11 +828,17 @@ def record_ticket(item, title, resource, target, vcn_cidr, subnet_cidr, public_i
     only entry gate and decides ALLOW/BLOCK at each step, with its
     reason shown on the run page and the ticket page. The assignee
     is internal only - the workflow always starts with infra-drafter."""
+    intent_hash = ticket_intent_hash(item, resource, target, vcn_cidr, subnet_cidr, public_ip)
+    existing = load_ticket_record(item)
+    if existing and existing.get("intent_hash") and existing.get("intent_hash") != intent_hash:
+        return ("BLOCKED - ticket intent already frozen for " + str(item).strip().upper()
+                + "; create a new ticket for changed intent.")
     rec = {
         "item": (item or "").strip().upper(),
         "title": title, "resource": resource, "target": target,
         "vcn_cidr": vcn_cidr, "subnet_cidr": subnet_cidr,
-        "public_ip": public_ip, "assignee": assignee,
+        "public_ip": public_ip, "intent_hash": intent_hash,
+        "assignee": assignee,
         "requester": requester, "priority": priority,
         "status": "Created - not run yet",
         "last_reason": "",
@@ -1067,7 +1091,15 @@ def create_ticket(request: Request, csrf_token: str = Form(""), ticket: str = Fo
     if not valid_item_id(item):
         return page("<div class='card'><h1>BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Create ticket")
     ticket = (ticket or "").strip() or "Create a private VCN"
-    record_ticket(item, ticket, resource, target, vcn_cidr, subnet_cidr, public_ip, "infra-drafter", requester, priority)
+    record_reason = record_ticket(item, ticket, resource, target, vcn_cidr, subnet_cidr, public_ip, "infra-drafter", requester, priority)
+    if record_reason.startswith("BLOCKED"):
+        return page("<div class='card'><h1>" + html.escape(record_reason) + "</h1><p><a href='/'>Back</a></p></div>", "Create ticket")
+    try:
+        _s, intent_resp = shim_call("POST", "/register-intent", {"item": item})
+        if not intent_resp.get("allow"):
+            return page("<div class='card'><h1>BLOCKED - ticket intent registration failed</h1><p>" + html.escape(str(intent_resp.get("reason", ""))) + "</p><p><a href='/'>Back</a></p></div>", "Create ticket")
+    except ShimNotRunning:
+        return page("<div class='card'><h1>Ticket saved, intent not registered</h1><p>Start Shim, then run ticket. Shim will register frozen intent before agent writes.</p><p><a href='/'>Back</a></p></div>", "Create ticket")
     return RedirectResponse(url="/?created=" + item, status_code=303)
 
 
@@ -3374,6 +3406,8 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
     # infra-drafter, who always starts the workflow.
     assignee = "infra-drafter"
     ticket_reason = record_ticket(item, ticket, resource, target, vcn_cidr, subnet_cidr, public_ip, assignee, requester, priority)
+    if ticket_reason.startswith("BLOCKED"):
+        return page("<div class='card'><h1>Run BLOCKED - ticket intent frozen</h1><p>" + html.escape(ticket_reason) + "</p><p><a href='/'>Back</a></p></div>", "Run stopped")
     steps.append("<li><b>ticket</b> - Jira accepted, assigned to agent - workflow starts with infra-drafter - <span class='allow'>ACCEPTED</span> - " + ticket_reason + "</li>")
 
     drafter = agent_by_id(agents, "infra-drafter")
@@ -3389,6 +3423,16 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
     if health.get("version") != 6:
         update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim version is not 6")
         return shim_not_running_page()
+    try:
+        _s, intent_resp = shim_call("POST", "/register-intent", {"item": item})
+    except ShimNotRunning:
+        update_ticket_status(item, "Shim not running - no writes, ticket saved", "Shim not running on http://127.0.0.1:8000")
+        return shim_not_running_page()
+    if not intent_resp.get("allow"):
+        reason = str(intent_resp.get("reason", "ticket intent registration failed"))
+        update_ticket_status(item, "BLOCKED at ticket intent - no Shim write", reason)
+        return page("<div class='card'><h1>Run BLOCKED - ticket intent</h1><p>" + html.escape(reason) + "</p><p><a href='/'>Back</a></p></div>", "Run stopped")
+    steps.append("<li><b>ticket intent</b> - frozen and registered with Shim - <span class='allow'>ALLOW</span> - " + html.escape(str(intent_resp.get("intent_hash", ""))[:16]) + "...</li>")
 
     # Draft content reflects the ticket as given, so the Shim can
     # judge it: a compute ticket produces a compute draft (Shim

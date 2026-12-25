@@ -143,3 +143,31 @@ class HardeningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TicketIntentTests(unittest.TestCase):
+    def test_intent_hash_matches_dashboard_shim(self):
+        record = {
+            "item": "ITEM-001",
+            "resource": "VCN",
+            "target": "Non-Production",
+            "vcn_cidr": "10.0.0.0/16",
+            "subnet_cidr": "10.0.1.0/24",
+            "public_ip": "No",
+        }
+        self.assertEqual(
+            dashboard.ticket_intent_hash(
+                "ITEM-001", "VCN", "Non-Production",
+                "10.0.0.0/16", "10.0.1.0/24", "No",
+            ),
+            shim.ticket_intent_hash_from_record(record),
+        )
+
+    def test_draft_must_match_registered_intent(self):
+        self.assertIsNone(shim.draft_intent_check("ITEM-001", GOOD))
+        self.assertIn(
+            "do not match frozen ticket intent",
+            shim.draft_intent_check(
+                "ITEM-001", GOOD.replace("10.0.1.0/24", "10.0.2.0/24")
+            ),
+        )

@@ -120,7 +120,103 @@ def safe_item_path(folder, item, suffix):
     return path
 
 
+def ticket_intent_from_record(record):
+    return {
+        "item": str(record.get("item") or "").strip().upper(),
+        "resource": str(record.get("resource") or "").strip(),
+        "target": str(record.get("target") or "").strip(),
+        "vcn_cidr": str(record.get("vcn_cidr") or "").strip(),
+        "subnet_cidr": str(record.get("subnet_cidr") or "").strip(),
+        "public_ip": str(record.get("public_ip") or "").strip(),
+    }
+
+
+def ticket_intent_hash_from_record(record):
+    payload = json.dumps(
+        ticket_intent_from_record(record), sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_ticket_intent(item):
+    if not valid_item_id(item):
+        return None, None, "BLOCK - invalid item id: use ITEM-001 format"
+    path = safe_item_path("Tickets", item, ".yaml")
+    if not path.exists():
+        return None, None, "BLOCK - ticket intent missing: " + item.strip().upper()
+    try:
+        record = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as e:
+        return None, None, "BLOCK - cannot read ticket intent: " + str(e)
+    intent = ticket_intent_from_record(record)
+    if intent["item"] != item.strip().upper():
+        return None, None, "BLOCK - ticket item does not match request"
+    calculated = ticket_intent_hash_from_record(record)
+    stored = str(record.get("intent_hash") or "").strip()
+    if stored and stored != calculated:
+        return intent, calculated, "BLOCK - ticket intent hash mismatch"
+    return intent, calculated, None
+
+
+def registered_intent_hash(item):
+    if not AUDIT_LOG_FILE.exists():
+        return None
+    found = None
+    for line in AUDIT_LOG_FILE.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if (
+            str(entry.get("item") or "").upper() == item.strip().upper()
+            and entry.get("action") == "register-intent"
+            and entry.get("decision") == "ALLOW"
+        ):
+            found = str(entry.get("fingerprint_expected") or "")
+    return found
+
+
+def ticket_intent_check(item):
+    intent, calculated, err = load_ticket_intent(item)
+    if err:
+        return err
+    registered = registered_intent_hash(item)
+    if not registered:
+        return "BLOCK - ticket intent not registered with Shim"
+    if registered != calculated:
+        return "BLOCK - ticket intent changed after registration"
+    if intent["resource"] not in ("VCN", "Subnet"):
+        return "BLOCK - ticket intent resource is not VCN/Subnet"
+    if intent["target"] != "Non-Production":
+        return "BLOCK - ticket intent target must be Non-Production for agent steps"
+    if intent["public_ip"] != "No":
+        return "BLOCK - ticket intent public IP must be No"
+    return None
+
+
+def draft_intent_check(item, content):
+    err = ticket_intent_check(item)
+    if err:
+        return err
+    intent, _calculated, _err = load_ticket_intent(item)
+    cidrs = CIDR_RE.findall(str(content or ""))
+    if cidrs != [intent["vcn_cidr"], intent["subnet_cidr"]]:
+        return (
+            "BLOCK - draft CIDRs do not match frozen ticket intent: expected "
+            + intent["vcn_cidr"] + " and " + intent["subnet_cidr"]
+        )
+    if not re.search(r"prohibit_public_ip_on_vnic\s*=\s*true\b", str(content or "")):
+        return "BLOCK - draft public IP setting does not match frozen ticket intent"
+    return None
+
+
 app = FastAPI(title="AgentGov shim")
+
+
+class RegisterIntentRequest(BaseModel):
+    item: str
 
 
 class CheckRequest(BaseModel):
@@ -487,6 +583,10 @@ def decide_with_token(agent_id, action, compartment, resource, token, item, fing
     fp_reason, expected = fingerprint_check(action, compartment, item, fingerprint)
     if fp_reason:
         return False, fp_reason, decoded, hist, expected
+    if action == "write" and compartment in ("Drafts", "Audit-Results", "Non-Production"):
+        intent_reason = ticket_intent_check(item)
+        if intent_reason:
+            return False, intent_reason, decoded, hist, expected
     allow, reason = decide(agent_id, action, compartment, resource)
     return allow, reason, decoded, hist, expected
 
@@ -542,6 +642,49 @@ def health():
     agents, policies = load_registry()
     return {"status": "ok", "version": 6, "agents": len(agents), "policies": len(policies), "token_required": True, "sod_enabled": True, "fingerprint_enabled": True, "deploy_enabled": True, "audit_log_enabled": True, "write_draft_enabled": True, "write_audit_enabled": True}
 
+
+
+@app.post("/register-intent")
+def register_intent(req: RegisterIntentRequest):
+    intent, calculated, err = load_ticket_intent(req.item)
+    if err:
+        audit_log_append(
+            "human-dashboard", "register-intent", "Tickets", req.item,
+            "BLOCK", err, None, calculated,
+        )
+        return {"item": req.item, "allow": False, "reason": err, "intent_hash": calculated}
+    registered = registered_intent_hash(req.item)
+    if registered and registered != calculated:
+        reason = "BLOCK - ticket intent changed after registration"
+        audit_log_append(
+            "human-dashboard", "register-intent", "Tickets", req.item,
+            "BLOCK", reason, calculated, registered,
+        )
+        return {"item": req.item, "allow": False, "reason": reason, "intent_hash": calculated}
+    if registered == calculated:
+        return {
+            "item": req.item,
+            "allow": True,
+            "reason": "ALLOW - ticket intent already registered",
+            "intent_hash": calculated,
+        }
+    ok, result = audit_log_append(
+        "human-dashboard", "register-intent", "Tickets", req.item,
+        "ALLOW", "INTENT_REGISTERED", None, calculated,
+    )
+    if not ok:
+        return {
+            "item": req.item,
+            "allow": False,
+            "reason": "BLOCK - audit log write failed: " + str(result),
+            "intent_hash": calculated,
+        }
+    return {
+        "item": req.item,
+        "allow": True,
+        "reason": "ALLOW - ticket intent registered",
+        "intent_hash": calculated,
+    }
 
 @app.get("/history")
 def history(item: str = ""):
@@ -760,7 +903,7 @@ def write_draft(req: WriteDraftRequest):
             "history": hist,
         }
     # Zero Trust input validation, after token/policy/SoD pass.
-    validation_reason = validate_draft_content(req.content, req.item)
+    validation_reason = validate_draft_content(req.content, req.item) or draft_intent_check(req.item, req.content)
     if validation_reason:
         audit_log_append(
             req.agent_id, "write", "Drafts", req.item,

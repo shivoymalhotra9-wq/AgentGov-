@@ -52,7 +52,7 @@ flowchart TB
 7. Draft, audit, and non-production deploy are three different identities. An agent attempt to write Production is BLOCKED by policy and logged.
 8. A human previews the draft, audit result and fingerprint, then approves the exact fingerprint into Production.
 
-The Shim does not read the ticket. The dashboard/drafter builds the request from the ticket — the Shim checks that request against the registry, the policies, and the item's history.
+The Shim reads the frozen ticket intent. Dashboard registers its hash in the Shim audit log; Shim blocks changed ticket intent and drafts whose CIDRs/public-IP setting differ from that intent.
 
 ## The Shim's 7 checks
 
@@ -84,6 +84,7 @@ In order, first fail = BLOCK:
 - Dashboard — ticket flow, wired LLM Run for VCN/subnet tickets, approval preview with live fingerprint re-check
 - Shim hardening (19 Dec 2026) — audited-fingerprint check at deploy, drafter-strength validation (VCN + subnet blocks, `prohibit_public_ip_on_vnic = true` required), health check before LLM
 - Mini-IVIP (24 Dec 2026) — read-only identity visibility at `/ivip` and `python3 ivip.py`: architecture, agent/human effective access, ticket dropdown story, ticket/draft/audit content, journey fingerprints with click-to-copy, timeline, risk flags, hash-chain replay. IVIP reads, Shim enforces; no writes, no tokens
+- Ticket-intent verification (25 Dec 2026) — frozen intent hash registered in Shim audit log; changed ticket or wrong-CIDR draft BLOCKED
 - Hardening (25 Dec 2026) — strict item IDs/path containment, POST + CSRF dashboard actions, auditor verdict bound to exact draft fingerprint, strict Shim Terraform allowlist, XSS escaping, strict CIDR before LLM, exact subnet audit, bound single-use tokens, locked/anchored audit log, calculated IVIP Production/chain status, automated tests
 
 **Proof:** ITEM-001 wired dashboard run, 15 Dec 2026 — LLM draft, audit PASS / LOW / `AUDIT_PASSED`, agent BLOCKED from Production, human approved, fingerprint `99936435…` identical in Drafts, Non-Production and Production · ITEM-022 live LLM draft allowed by the Shim (`25eaf65f…`) · forged and expired tokens BLOCKED · 19 Dec hardening: tampered-after-audit draft `db040200…` BLOCKED, subnet-only draft BLOCKED, clean ITEM-001 VERIFIED `99936435…` · 24 Dec mini-IVIP: chain VALID, fingerprints ALL SAME, risk flags incl Production attempt/tamper/invalid draft/known gap
@@ -122,7 +123,6 @@ Stated plainly, because they are the next work:
 
 ## Next
 
-1. Shim ticket-intent verification — frozen ticket intent hash, Shim exact CIDR/public-IP check
 2. Playbook Governance — identity bound to approved playbook version/hash/tools, Shim enforces
 3. Proposal Cache (G-06) — cache proposals, never approvals; hit still validation, Shim, audit, human
 4. Credential Broker — local encrypted vault, agent sees results, never raw credentials
