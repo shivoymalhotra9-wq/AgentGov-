@@ -403,6 +403,15 @@ POLICY_RE = re.compile(
 
 app = FastAPI(title="AgentGov dashboard")
 
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
 DRAFT_TF = """# {item} - {ticket}
 # Drafted by infra-drafter. Private VCN only, no public ingress.
 resource "oci_core_vcn" "private_vcn" {{
@@ -830,10 +839,10 @@ def page(body, page_title="Home"):
     Normal performance, thin green patterned strip, white rounded cards,
     green pill status. Left nav on every screen."""
     _latest_tickets = discover_tickets()
-    _flow_href = "/ticket?item=" + _latest_tickets[-1] if _latest_tickets else "/tickets"
+    _flow_href = "/ticket?item=" + html.escape(_latest_tickets[-1], quote=True) if _latest_tickets else "/tickets"
     _sidenav_jira = '<a href="/">Create ticket</a><a href="/tickets">Tickets</a><a href="' + _flow_href + '">Ticket flow</a><a href="/live">Live agents</a>'
     return """<!doctype html>
-<html><head><meta charset="utf-8"><title>AgentGov - """ + page_title + """ | OCI Console</title>
+<html><head><meta charset="utf-8"><title>AgentGov - """ + html.escape(str(page_title)) + """ | OCI Console</title>
 <style>
 *{box-sizing:border-box}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;margin:0;background:#f5f6f7;color:#1d1d1f}
@@ -1053,7 +1062,9 @@ def tickets_screen():
         fp_short = _fp8(fp) if fp else "-"
         _assignee = str(rec.get("assignee") or "infra-drafter") if rec else "infra-drafter"
         rows += "<tr><td><a href=\"/ticket?item={}\"> {} </a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/ticket?item={}\">Ticket flow</a></td></tr>".format(
-            item, item, title, resource, target, _assignee, status, fp_short, item)
+            html.escape(item, quote=True), html.escape(item), html.escape(title),
+            html.escape(resource), html.escape(target), html.escape(_assignee),
+            html.escape(status), html.escape(fp_short), html.escape(item, quote=True))
     if not rows:
         rows = "<tr><td colspan='8'>No tickets yet - create one from <a href=\"/\">Create ticket</a>.</td></tr>"
     body = """<div class="card"><h1>Tickets in system</h1>
@@ -2803,13 +2814,18 @@ def compartment_screen(name: str = "Drafts"):
     if name not in COMPARTMENTS:
         return page("<div class=\"card\"><h1>Not found</h1><p>Unknown compartment: " + name + ". Compartments are: " + ", ".join(COMPARTMENTS) + ".</p><p><a href='/oci'>Back to OCI Console</a></p></div>", "Compartment")
     names = list_files(name)
-    files_html = "".join("<li><a href=\"/file?compartment={}&name={}\">" + n + "</a></li>".format(name, n) for n in names) or "<li><i>empty</i></li>"
+    files_html = "".join(
+        "<li><a href=\"/file?compartment={}&name={}\">".format(
+            html.escape(name, quote=True), html.escape(n, quote=True)
+        ) + html.escape(n) + "</a></li>"
+        for n in names
+    ) or "<li><i>empty</i></li>"
     body = """<div class="card"><h1>Compartment: {}</h1>
 <p class="note">{}</p>
 <p><a href="/oci">Back to OCI Console</a> | <a href="/iam">IAM</a> | <a href="/">Jira</a></p></div>
 {}
 <div class="card"><h2>Files in this compartment</h2><ul>{}</ul></div>
-""".format(name, COMPARTMENT_PURPOSE.get(name, ""), _compartment_decision_html(name), files_html)
+""".format(html.escape(name), html.escape(COMPARTMENT_PURPOSE.get(name, "")), _compartment_decision_html(name), files_html)
     return page(body, "Compartment: " + name)
 
 
@@ -2908,7 +2924,9 @@ def file_view(compartment: str = "Drafts", name: str = ""):
             "<p><a href='/'>Back to Jira</a> | <a href='/oci'>OCI Console</a> | <a href='/compartment?name={}'>Compartment {}</a></p></div>"
             + _file_summary_html(compartment, safe)
             + "<div class=\"card\"><h2>File content</h2><pre>{}</pre></div>").format(
-                compartment, safe, compartment, compartment, f.read_text(encoding="utf-8"))
+                html.escape(compartment), html.escape(safe),
+                html.escape(compartment, quote=True), html.escape(compartment),
+                html.escape(f.read_text(encoding="utf-8")))
     return page(body, compartment + " - " + safe)
 
 
