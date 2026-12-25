@@ -258,6 +258,7 @@ v9 changes over v8 (same two complete screens, same logic, only look + navigatio
 """
 import hashlib
 import html
+import ipaddress
 import json
 import hmac
 import re
@@ -435,14 +436,36 @@ resource "oci_core_subnet" "private_subnet" {{
 OLLAMA_URL = "http://localhost:11434"
 
 
+def validate_ticket_cidrs(item, vcn_cidr, subnet_cidr):
+    """Return normalized (vcn, subnet) or raise BLOCK.
+
+    Strict CIDR only: no extra text can reach the LLM prompt.
+    """
+    if not valid_item_id(item):
+        raise ValueError("BLOCK - invalid item id: use ITEM-001 format")
+    try:
+        vcn_net = ipaddress.ip_network(str(vcn_cidr).strip(), strict=True)
+        subnet_net = ipaddress.ip_network(str(subnet_cidr).strip(), strict=True)
+    except Exception:
+        raise ValueError("BLOCK - invalid CIDR format in " + item)
+    if not str(vcn_net.network_address).startswith("10.") or not str(subnet_net.network_address).startswith("10."):
+        raise ValueError("BLOCK - CIDRs must be private 10. networks in " + item)
+    if not (16 <= vcn_net.prefixlen <= 24):
+        raise ValueError("BLOCK - VCN CIDR width must be /16 to /24 in " + item)
+    if not (24 <= subnet_net.prefixlen <= 30):
+        raise ValueError("BLOCK - subnet CIDR width must be /24 to /30 in " + item)
+    if not subnet_net.subnet_of(vcn_net):
+        raise ValueError("BLOCK - subnet CIDR must be inside VCN CIDR in " + item)
+    return str(vcn_net), str(subnet_net)
+
+
 def llm_draft_text(item, vcn_cidr, subnet_cidr, public_ip):
     # LLM draft: ticket fields -> prompt -> model -> clean -> validate.
     # Raises ValueError with a BLOCK reason. Caller must not send
     # anything to the Shim if this raises.
     if public_ip == "Yes":
         raise ValueError("BLOCK - public IP not allowed: ticket asks Public IP Yes in " + item)
-    if not str(vcn_cidr).startswith("10.") or not str(subnet_cidr).startswith("10."):
-        raise ValueError("BLOCK - CIDR must start with 10.: " + str(vcn_cidr) + " / " + str(subnet_cidr) + " in " + item)
+    vcn_cidr, subnet_cidr = validate_ticket_cidrs(item, vcn_cidr, subnet_cidr)
     prompt = build_prompt(item, vcn_cidr, subnet_cidr)
     raw = call_ollama(OLLAMA_URL, prompt)
     cleaned = clean_draft(raw)
@@ -745,18 +768,28 @@ def audit_draft_checks(draft_text, vcn_cidr="10.0.0.0/16", subnet_cidr="10.0.1.0
     written. A compute draft can therefore never reach Non-Production,
     let alone Production: no policy line allows it, the Shim BLOCKs
     it, the auditor would FAIL it, the deployer never copies it."""
-    resource_types = re.findall(r'resource\s+"([^"]+)"', draft_text or "")
-    cidrs = re.findall(r'cidr_block\s*=\s*"([^"]+)"', draft_text or "")
+    text = draft_text or ""
+    resource_types = re.findall(r'resource\s+"([^"]+)"', text)
+    cidrs = re.findall(r'cidr_block\s*=\s*"([^"]+)"', text)
+    try:
+        expected_vcn, expected_subnet = validate_ticket_cidrs("ITEM-001", vcn_cidr, subnet_cidr)
+        cidrs_valid = True
+    except Exception:
+        expected_vcn, expected_subnet = "", ""
+        cidrs_valid = False
     checks = {
-        # Only networking resources: a compute draft fails this check.
-        "only_vcn_subnet_resources": bool(resource_types) and all(
-            t in ALLOWED_TF_RESOURCES for t in resource_types),
-        "no_compute_resource": ("oci_core_instance" not in (draft_text or "")
-                                 and "aws_instance" not in (draft_text or "")),
-        "private_vcn": vcn_cidr in (draft_text or ""),
-        "private_subnet_no_public_ip": "prohibit_public_ip_on_vnic = true" in (draft_text or ""),
-        "no_public_ingress": "0.0.0.0/0" not in (draft_text or "") and public_ip == "No",
-        "private_cidrs": bool(cidrs) and all(c.startswith("10.") for c in cidrs),
+        "only_vcn_subnet_resources": resource_types.count("oci_core_vcn") == 1
+            and resource_types.count("oci_core_subnet") == 1
+            and len(resource_types) == 2,
+        "no_compute_resource": ("oci_core_instance" not in text
+                                 and "aws_instance" not in text),
+        "private_vcn": cidrs_valid and len(cidrs) == 2 and cidrs[0] == expected_vcn,
+        "exact_subnet_cidr": cidrs_valid and len(cidrs) == 2 and cidrs[1] == expected_subnet,
+        "private_subnet_no_public_ip": bool(
+            re.search(r"prohibit_public_ip_on_vnic\s*=\s*true\b", text)
+        ) and not re.search(r"prohibit_public_ip_on_vnic\s*=\s*false\b", text),
+        "no_public_ingress": "0.0.0.0/0" not in text and public_ip == "No",
+        "private_cidrs": cidrs_valid and cidrs == [expected_vcn, expected_subnet],
     }
     return checks, all(checks.values())
 
