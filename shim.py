@@ -66,6 +66,7 @@ Run it:
   python3 -m uvicorn shim:app --port 8000
 """
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -276,36 +277,98 @@ def fingerprint_check(action, compartment, item, fingerprint):
 
 
 def validate_draft_content(content, item):
-    """Zero Trust input validation for a Terraform draft.
+    """Strict allowlist validation for a Terraform draft.
 
-    Return (blocked_reason or None). None = content passes.
+    Exactly one VCN and one subnet. Only approved attributes.
+    Comments cannot satisfy checks. Nested blocks, modules,
+    provisioners, expressions and extra resources BLOCK.
+    Return blocked reason or None.
     """
     if content is None or not str(content).strip():
         return "BLOCK - draft content is empty: " + item
     if len(str(content)) > MAX_DRAFT_CHARS:
         return "BLOCK - draft content exceeds 20000 chars: " + item
-    text = str(content)
-    found = RESOURCE_RE.findall(text)
-    if not found:
-        return "BLOCK - draft contains no VCN/subnet resource: " + item
-    for rtype in found:
-        if rtype in ("oci_core_instance", "aws_instance"):
-            return "BLOCK - compute resource not allowed in draft: " + rtype + " in " + item
-        if rtype not in ALLOWED_DRAFT_RESOURCES:
-            return "BLOCK - resource type not allowed in draft: " + rtype + " in " + item
-    if "oci_core_vcn" not in found:
-        return "BLOCK - draft must contain an oci_core_vcn block: " + item
-    if "oci_core_subnet" not in found:
-        return "BLOCK - draft must contain an oci_core_subnet block: " + item
-    for cidr in CIDR_RE.findall(text):
-        if not str(cidr).strip().startswith("10."):
-            return "BLOCK - CIDR must start with 10.: " + str(cidr) + " in " + item
-    if PUBLIC_IP_FALSE_RE.search(text):
-        return "BLOCK - public IP not allowed: prohibit_public_ip_on_vnic = false in " + item
-    if not re.search(r"prohibit_public_ip_on_vnic\s*=\s*true", text, re.IGNORECASE):
+
+    allowed_attrs = {
+        "oci_core_vcn": {"cidr_block", "compartment_id", "display_name", "dns_label"},
+        "oci_core_subnet": {
+            "cidr_block", "compartment_id", "vcn_id", "display_name",
+            "dns_label", "prohibit_public_ip_on_vnic",
+            "prohibit_internet_ingress",
+        },
+    }
+    blocks = []
+    current = None
+
+    for raw_line in str(content).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if current is None:
+            match = re.fullmatch(
+                r'resource\s+"(oci_core_vcn|oci_core_subnet)"\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{',
+                line,
+            )
+            if not match:
+                return "BLOCK - only one VCN and one subnet resource allowed: " + item
+            current = {"type": match.group(1), "name": match.group(2), "attrs": {}}
+            continue
+        if line == "}":
+            blocks.append(current)
+            current = None
+            continue
+        if line.endswith("{") or "{" in line:
+            return "BLOCK - nested Terraform blocks not allowed: " + item
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)", line)
+        if not match:
+            return "BLOCK - invalid Terraform line: " + item
+        attr, value = match.group(1), match.group(2).strip()
+        if attr not in allowed_attrs[current["type"]]:
+            return "BLOCK - attribute not allowed: " + attr + " in " + item
+        if attr in current["attrs"]:
+            return "BLOCK - duplicate attribute: " + attr + " in " + item
+        if value.startswith('"'):
+            if not re.fullmatch(r'"[^"\\]+"', value):
+                return "BLOCK - invalid string value for " + attr + ": " + item
+            value = value[1:-1]
+        elif value not in ("true", "false") and not re.fullmatch(
+            r"oci_core_vcn\.[A-Za-z_][A-Za-z0-9_-]*\.id", value
+        ):
+            return "BLOCK - expression value not allowed for " + attr + ": " + item
+        current["attrs"][attr] = value
+
+    if current is not None:
+        return "BLOCK - unclosed Terraform block: " + item
+    types = [block["type"] for block in blocks]
+    if types.count("oci_core_vcn") != 1 or types.count("oci_core_subnet") != 1 or len(blocks) != 2:
+        return "BLOCK - draft must contain exactly one VCN and one subnet: " + item
+
+    vcn = next(block for block in blocks if block["type"] == "oci_core_vcn")
+    subnet = next(block for block in blocks if block["type"] == "oci_core_subnet")
+    for block in blocks:
+        for required in ("cidr_block", "compartment_id"):
+            if not block["attrs"].get(required):
+                return "BLOCK - missing " + required + ": " + item
+    if subnet["attrs"].get("vcn_id") != "oci_core_vcn." + vcn["name"] + ".id":
+        return "BLOCK - subnet vcn_id must reference the draft VCN: " + item
+    if subnet["attrs"].get("prohibit_public_ip_on_vnic") != "true":
         return "BLOCK - subnet must set prohibit_public_ip_on_vnic = true in " + item
-    if "0.0.0.0/0" in text:
-        return "BLOCK - public ingress not allowed: 0.0.0.0/0 in " + item
+    if subnet["attrs"].get("prohibit_internet_ingress", "true") != "true":
+        return "BLOCK - subnet must prohibit internet ingress: " + item
+
+    try:
+        vcn_net = ipaddress.ip_network(vcn["attrs"]["cidr_block"], strict=True)
+        subnet_net = ipaddress.ip_network(subnet["attrs"]["cidr_block"], strict=True)
+    except Exception:
+        return "BLOCK - invalid CIDR: " + item
+    if not str(vcn_net.network_address).startswith("10.") or not str(subnet_net.network_address).startswith("10."):
+        return "BLOCK - CIDRs must be private 10. networks: " + item
+    if not (16 <= vcn_net.prefixlen <= 24):
+        return "BLOCK - VCN CIDR width must be /16 to /24: " + item
+    if not (24 <= subnet_net.prefixlen <= 30):
+        return "BLOCK - subnet CIDR width must be /24 to /30: " + item
+    if not subnet_net.subnet_of(vcn_net):
+        return "BLOCK - subnet CIDR must be inside VCN CIDR: " + item
     return None
 
 
