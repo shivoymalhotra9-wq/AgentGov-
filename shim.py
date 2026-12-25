@@ -98,6 +98,22 @@ PUBLIC_IP_FALSE_RE = re.compile(
     r"prohibit_public_ip_on_vnic\s*=\s*false", re.IGNORECASE
 )
 
+ITEM_ID_RE = re.compile(r"^ITEM-[0-9]+$")
+
+
+def valid_item_id(item):
+    return bool(ITEM_ID_RE.fullmatch((item or "").strip().upper()))
+
+
+def safe_item_path(folder, item, suffix):
+    if not valid_item_id(item):
+        raise ValueError("invalid item id")
+    base = (BASE / folder).resolve()
+    path = (base / (item.strip().lower() + suffix)).resolve()
+    if base not in path.parents:
+        raise ValueError("item path escapes folder")
+    return path
+
 
 app = FastAPI(title="AgentGov shim")
 
@@ -190,7 +206,7 @@ def item_history(item):
         "production_fingerprint": None,
         "approved_fingerprint": None,
     }
-    if not low:
+    if not valid_item_id(item):
         return out
     out["in_drafts"] = (BASE / "Drafts" / (low + ".tf")).exists()
     out["in_nonprod"] = (BASE / "Non-Production" / (low + ".tf")).exists()
@@ -353,6 +369,8 @@ def decide(agent_id, action, compartment, resource):
 
 def decide_with_token(agent_id, action, compartment, resource, token, item, fingerprint):
     """Return (allow, reason, decoded, history, expected_fp)."""
+    if item and not valid_item_id(item):
+        return False, "BLOCK - invalid item id: use ITEM-001 format", None, item_history(""), None
     hist = item_history(item)
     if action not in ("read", "write"):
         return False, "action must be read or write", None, hist, None

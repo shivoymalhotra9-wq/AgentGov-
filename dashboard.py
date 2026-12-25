@@ -573,14 +573,31 @@ def discover_tickets():
 
 
 TICKETS_DIR = BASE / "Tickets"
+ITEM_ID_RE = re.compile(r"^ITEM-[0-9]+$")
+
+
+def valid_item_id(item):
+    return bool(ITEM_ID_RE.fullmatch((item or "").strip().upper()))
+
+
+def safe_item_path(folder, item, suffix):
+    if not valid_item_id(item):
+        raise ValueError("Invalid item id: use ITEM-001 format")
+    base = (BASE / folder).resolve()
+    path = (base / (item.strip().lower() + suffix)).resolve()
+    if base not in path.parents:
+        raise ValueError("Invalid item path")
+    return path
 
 
 def _ticket_path(item):
-    return TICKETS_DIR / ((item or "").strip().lower() + ".yaml")
+    return safe_item_path("Tickets", item, ".yaml")
 
 
 def load_ticket_record(item):
     """Ticket record from Tickets/<item>.yaml, or None."""
+    if not valid_item_id(item):
+        return None
     f = _ticket_path(item)
     if not f.exists():
         return None
@@ -965,6 +982,8 @@ def create_ticket(ticket: str = "Create a private VCN", item: str = "ITEM-003", 
     with a confirmation and links to the Ticket flow and Tickets in
     system. The workflow runs only from /ticket, via /run."""
     item = (item or "").strip().upper() or "ITEM-002"
+    if not valid_item_id(item):
+        return page("<div class='card'><h1>BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Create ticket")
     ticket = (ticket or "").strip() or "Create a private VCN"
     record_ticket(item, ticket, resource, target, vcn_cidr, subnet_cidr, public_ip, "infra-drafter", requester, priority)
     return RedirectResponse(url="/?created=" + item, status_code=303)
@@ -3073,10 +3092,13 @@ def vcn_screen(item: str = "", name: str = ""):
 
 @app.get("/approve", response_class=HTMLResponse)
 def approve(item: str = "ITEM-003"):
-    low = item.strip().lower() or "item-003"
-    audit_file = BASE / "Audit-Results" / (low + ".yaml")
-    nonprod_file = BASE / "Non-Production" / (low + ".tf")
-    prod_file = BASE / "Production" / (low + ".tf")
+    item = (item or "").strip().upper() or "ITEM-003"
+    if not valid_item_id(item):
+        return page("<div class='card'><h1>Push BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Approve")
+    low = item.lower()
+    audit_file = safe_item_path("Audit-Results", item, ".yaml")
+    nonprod_file = safe_item_path("Non-Production", item, ".tf")
+    prod_file = safe_item_path("Production", item, ".tf")
     if not audit_file.exists() or "verdict: PASS" not in audit_file.read_text(encoding="utf-8"):
         return page("<div class=\"card\"><h1>Push BLOCKED - no PASS audit</h1><p>Human review cannot push " + item + " to Production without an AUDIT_PASSED result.</p><p><a href='/'>Back</a></p></div>", "Approve")
     if not nonprod_file.exists():
@@ -3133,8 +3155,10 @@ def verify(item: str = "ITEM-003"):
     Production file yet: nothing to verify, nothing is recorded, Step 8
     stays WAITING."""
     item = (item or "").strip().upper() or "ITEM-003"
+    if not valid_item_id(item):
+        return page("<div class='card'><h1>BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Verification")
     low = item.lower()
-    prod_file = BASE / "Production" / (low + ".tf")
+    prod_file = safe_item_path("Production", item, ".tf")
     if not prod_file.exists():
         body = """<div class="card"><h1>Nothing to verify - {}</h1>
 <p>No Production file yet - Production/{}.tf does not exist, so there is nothing to verify. Post-deploy verification runs after a human approves and pushes to Production.</p>
@@ -3182,7 +3206,9 @@ def run(ticket: str = "Create a private VCN", item: str = "ITEM-003", resource: 
     the ticket record. A blocked step stops the flow."""
     agents, policies = load_data()
     parsed = parsed_policies(policies)
-    item = item.strip() or "ITEM-002"
+    item = (item or "").strip().upper() or "ITEM-002"
+    if not valid_item_id(item):
+        return page("<div class='card'><h1>Run BLOCKED - invalid item id</h1><p>Use ITEM-001 format.</p><p><a href='/'>Back</a></p></div>", "Run stopped")
     ticket = ticket.strip() or "Create a private VCN"
     steps = []
     # Jira records the ticket FIRST and saves Tickets/<item>.yaml, so
