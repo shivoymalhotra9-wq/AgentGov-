@@ -29,6 +29,7 @@ Usage, from inside the AgentGov folder:
   python3 token_service.py verify <token>
 """
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -78,7 +79,7 @@ def load_agents():
     return agents
 
 
-def mint(agent_id, group, capability, minutes=5):
+def mint(agent_id, group, capability, item, action, compartment, minutes=5):
     private_pem, _public_pem = load_or_create_keys()
     now = datetime.now(timezone.utc)
     payload = {
@@ -86,13 +87,18 @@ def mint(agent_id, group, capability, minutes=5):
         "group": group,
         "capability": capability,
         "iss": "agentgov-token-service",
+        "aud": "agentgov-shim",
+        "jti": uuid.uuid4().hex,
+        "item": str(item).strip().upper(),
+        "action": action,
+        "compartment": compartment,
         "iat": now,
         "exp": now + timedelta(minutes=minutes),
     }
     return jwt.encode(payload, private_pem, algorithm="RS256")
 
 
-def mint_for_agent(agent_id):
+def mint_for_agent(agent_id, item, action, compartment):
     """Mint for one agent from the registry. Returns (token, error)."""
     try:
         agents = load_agents()
@@ -107,7 +113,7 @@ def mint_for_agent(agent_id):
     capability = str(agent.get("capability"))
     if not group or not capability:
         return None, "BLOCK - agent has no group/capability in registry: " + agent_id
-    return mint(agent_id, group, capability, minutes=5), None
+    return mint(agent_id, group, capability, item, action, compartment, minutes=5), None
 
 
 def verify(token):
@@ -115,6 +121,8 @@ def verify(token):
     return jwt.decode(
         token, public_pem, algorithms=["RS256"],
         issuer="agentgov-token-service",
+        audience="agentgov-shim",
+        options={"require": ["exp", "iat", "iss", "aud", "jti"]},
     )
 
 
@@ -123,8 +131,11 @@ def main():
         print("Usage: python3 token_service.py mint <agent_id> | verify <token>")
         return 1
     if sys.argv[1] == "mint":
-        agent_id = sys.argv[2] if len(sys.argv) > 2 else "infra-drafter"
-        token, err = mint_for_agent(agent_id)
+        if len(sys.argv) != 6:
+            print("Usage: python3 token_service.py mint <agent_id> <ITEM-001> <read|write> <compartment>")
+            return 1
+        agent_id, item, action, compartment = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+        token, err = mint_for_agent(agent_id, item, action, compartment)
         if err:
             print(err)
             return 1
@@ -143,7 +154,7 @@ def main():
             print("BLOCK - invalid token: " + str(e))
             return 1
         print("OK - verified:")
-        for k in ("sub", "group", "capability", "iss", "exp"):
+        for k in ("sub", "group", "capability", "iss", "aud", "jti", "item", "action", "compartment", "exp"):
             print("  " + k + ": " + str(decoded.get(k)))
         return 0
     print("Usage: python3 token_service.py mint <agent_id> | verify <token>")

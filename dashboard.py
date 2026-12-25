@@ -267,6 +267,7 @@ import shutil
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 import jwt
@@ -313,7 +314,7 @@ class ShimNotRunning(Exception):
     """The Shim on port 8000 could not be reached."""
 
 
-def mint_token(agent_id):
+def mint_token(agent_id, item, action, compartment):
     """Mint a 5-minute RS256 token for one agent, server-side only.
 
     Replicates token_service v2: sub/group/capability from agents.yaml,
@@ -338,6 +339,11 @@ def mint_token(agent_id):
             "group": str(agent.get("group")),
             "capability": str(agent.get("capability")),
             "iss": "agentgov-token-service",
+            "aud": "agentgov-shim",
+            "jti": uuid.uuid4().hex,
+            "item": str(item).strip().upper(),
+            "action": action,
+            "compartment": compartment,
             "iat": now,
             "exp": now + 5 * 60,
         },
@@ -3345,7 +3351,7 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
     # first, then the auditor audits. The token is minted server-side
     # only and never appears in HTML.
     try:
-        draft_token = mint_token("infra-drafter")
+        draft_token = mint_token("infra-drafter", item, "write", "Drafts")
         _s, draft_resp = shim_call("POST", "/write-draft", {
             "agent_id": "infra-drafter", "item": item,
             "content": draft_text, "token": draft_token,
@@ -3375,7 +3381,7 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
     verdict = "PASS" if passed else "FAIL"
     impact = "LOW" if passed else "HIGH"
     try:
-        auditor_token = mint_token("security-auditor")
+        auditor_token = mint_token("security-auditor", item, "write", "Audit-Results")
         _s, audit_resp = shim_call("POST", "/write-audit", {
             "agent_id": "security-auditor", "item": item,
             "verdict": verdict, "impact": impact,
@@ -3412,7 +3418,7 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
 
     # --- Step 3: deploy to Non-Production, via Shim. ---
     try:
-        deployer_token = mint_token("infra-deployer-nonprod")
+        deployer_token = mint_token("infra-deployer-nonprod", item, "write", "Non-Production")
         _s, fp_resp = shim_call("GET", "/fingerprint?item=" + item)
         fingerprint = fp_resp.get("draft_fingerprint")
         _s, deploy_resp = shim_call("POST", "/deploy", {
@@ -3442,7 +3448,7 @@ def run(request: Request, csrf_token: str = Form(""), ticket: str = Form("Create
     # and push it, via /approve. This is a Shim decision, not a Jira
     # or dashboard decision. ---
     try:
-        prod_token = mint_token("infra-deployer-nonprod")
+        prod_token = mint_token("infra-deployer-nonprod", item, "write", "Production")
         _s, prod_resp = shim_call("POST", "/check", {
             "agent_id": "infra-deployer-nonprod", "action": "write",
             "compartment": "Production", "resource": "",

@@ -100,6 +100,7 @@ PUBLIC_IP_FALSE_RE = re.compile(
 )
 
 ITEM_ID_RE = re.compile(r"^ITEM-[0-9]+$")
+USED_TOKEN_JTIS = set()
 
 
 def valid_item_id(item):
@@ -372,8 +373,8 @@ def validate_draft_content(content, item):
     return None
 
 
-def verify_token(token, agent_id, agent):
-    """Return (decoded, error). decoded is None on any failure."""
+def verify_token(token, agent_id, agent, item, action, compartment):
+    """Return (decoded, error). Token is bound and single-use."""
     if not token:
         return None, "BLOCK - no token - a token is required"
     try:
@@ -384,6 +385,8 @@ def verify_token(token, agent_id, agent):
         decoded = jwt.decode(
             token, public_pem, algorithms=["RS256"],
             issuer="agentgov-token-service",
+            audience="agentgov-shim",
+            options={"require": ["exp", "iat", "iss", "aud", "jti"]},
         )
     except jwt.ExpiredSignatureError:
         return None, "BLOCK - token expired"
@@ -395,6 +398,26 @@ def verify_token(token, agent_id, agent):
         return None, "BLOCK - token group does not match registry for " + agent_id
     if str(decoded.get("capability")) != str(agent.get("capability")):
         return None, "BLOCK - token capability does not match registry for " + agent_id
+    if str(decoded.get("item", "")).upper() != str(item or "").upper():
+        return None, "BLOCK - token is not bound to this item"
+    if str(decoded.get("action", "")) != action:
+        return None, "BLOCK - token is not bound to this action"
+    if str(decoded.get("compartment", "")) != compartment:
+        return None, "BLOCK - token is not bound to this compartment"
+    jti = str(decoded.get("jti", ""))
+    if jti in USED_TOKEN_JTIS:
+        return None, "BLOCK - token already used"
+    # Replay protection survives Shim restart through a local used-token file.
+    used_file = BASE / "used_token_jtis.txt"
+    try:
+        if used_file.exists() and jti in used_file.read_text(encoding="utf-8").splitlines():
+            USED_TOKEN_JTIS.add(jti)
+            return None, "BLOCK - token already used"
+        with open(used_file, "a", encoding="utf-8") as f:
+            f.write(jti + "\n")
+    except Exception as e:
+        return None, "BLOCK - cannot record token use: " + str(e)
+    USED_TOKEN_JTIS.add(jti)
     return decoded, None
 
 
@@ -452,7 +475,7 @@ def decide_with_token(agent_id, action, compartment, resource, token, item, fing
         return False, "unknown agent: " + agent_id, None, hist, None
     if str(agent.get("status")) != "active":
         return False, "agent is not active: " + agent_id, None, hist, None
-    decoded, err = verify_token(token, agent_id, agent)
+    decoded, err = verify_token(token, agent_id, agent, item, action, compartment)
     if err:
         return False, err, None, hist, None
     sod_reason = sod_check(agent_id, action, compartment, item)

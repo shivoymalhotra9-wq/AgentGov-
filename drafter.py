@@ -58,6 +58,7 @@ import json
 import re
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -351,7 +352,7 @@ def validate_draft_content(content, item, vcn_cidr=None, subnet_cidr=None):
     return None
 
 
-def mint_token(agent_id):
+def mint_token(agent_id, item, action, compartment):
     """Mint a 5-minute RS256 token, same logic as dashboard mint_token."""
     with open(BASE / "agents.yaml", encoding="utf-8") as f:
         agents_data = yaml.safe_load(f) or {}
@@ -370,6 +371,11 @@ def mint_token(agent_id):
             "group": str(agent.get("group")),
             "capability": str(agent.get("capability")),
             "iss": "agentgov-token-service",
+            "aud": "agentgov-shim",
+            "jti": uuid.uuid4().hex,
+            "item": str(item).strip().upper(),
+            "action": action,
+            "compartment": compartment,
             "iat": now,
             "exp": now + 5 * 60,
         },
@@ -450,7 +456,7 @@ def main(argv=None):
         return 0
 
     try:
-        token = mint_token("infra-drafter")
+        token = mint_token("infra-drafter", item, "write", "Drafts")
     except Exception as exc:
         print("BLOCK - could not mint a token for infra-drafter: " + str(exc))
         return 1
