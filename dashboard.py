@@ -2563,6 +2563,29 @@ def ivip_screen(item: str = ""):
                 events.append(json.loads(line))
             except Exception:
                 corrupt_lines += 1
+    prev_hash = "GENESIS"
+    chain_ok = corrupt_lines == 0
+    for e in events:
+        if e.get("prev_hash") != prev_hash:
+            chain_ok = False
+        payload = {k: v for k, v in e.items() if k != "hash"}
+        calc = hashlib.sha256(
+            (prev_hash + json.dumps(payload, sort_keys=True, separators=(",", ":"))).encode()
+        ).hexdigest()
+        if calc != e.get("hash"):
+            chain_ok = False
+        prev_hash = e.get("hash", "")
+    anchor = open("audit_log.anchor").read().strip() if os.path.exists("audit_log.anchor") else ""
+    anchor_ok = bool(anchor and prev_hash and anchor == prev_hash)
+    agent_groups = {a.get("group") for a in agents}
+    agent_production_policies = [
+        pol for pol in policies
+        if pol["group"] in agent_groups and pol["compartment"] == "Production"
+    ]
+    human_production_policies = [
+        pol for pol in policies
+        if pol["group"] not in agent_groups and pol["compartment"] == "Production"
+    ]
     def read(path):
         return open(path).read() if os.path.exists(path) else ""
     def fp(path):
@@ -2620,18 +2643,40 @@ def ivip_screen(item: str = ""):
     <span class="step"><b>Human Approve</b><br>Shivoy</span> &#8594;
     <span class="step"><b>Production</b><br>human only</span></p>
     <p><span class="chip prod">No agent Production</span> <span class="chip ok">Agents never talk directly - Shim is the only door</span></p></div>
-    <div class="ivip-grid">"""
+    """
+    body += '<div class="card"><h2>Live control check</h2>'
+    body += '<p><b>Agent Production policies:</b> ' + (
+        '<span class="chip block">DANGER - ' + str(len(agent_production_policies)) + ' found</span>'
+        if agent_production_policies else '<span class="chip ok">0 - Production BLOCK calculated</span>'
+    ) + '</p>'
+    body += '<p><b>Human Production policies:</b> ' + html.escape(str(len(human_production_policies))) + '</p>'
+    body += '<p><b>Audit chain:</b> ' + (
+        '<span class="chip ok">VALID</span>' if chain_ok else '<span class="chip block">BROKEN</span>'
+    ) + ' <b>Anchor:</b> ' + (
+        '<span class="chip ok">MATCH</span>' if anchor_ok else '<span class="chip block">MISMATCH/MISSING</span>'
+    ) + ' <b>Corrupt lines:</b> ' + str(corrupt_lines) + '</p></div>'
+    body += '<div class="ivip-grid">'
     for a in agents:
         body += f'<div class="card"><h2>{html.escape(a["id"])}</h2><p><b>Group:</b> {html.escape(a["group"])}<br><b>Capability:</b> {html.escape(a["capability"])}<br><b>Owner:</b> {html.escape(str(a.get("owner","")))}<br><b>Status:</b> {html.escape(a["status"])}<br><b>Risk:</b> {html.escape(str(a.get("risk_tier","")))}</p>'
         for pol in policies:
             if pol["group"] == a["group"]:
                 body += f'<p><span class="chip ok">{pol["verb"]}</span> {pol["resource"]} in <b>{pol["compartment"]}</b></p>'
-        body += '<p><span class="chip prod">Production BLOCK</span></p></div>'
+        own_prod = [pol for pol in agent_production_policies if pol["group"] == a["group"]]
+        body += (
+            '<p><span class="chip block">DANGER - Production policy found</span></p></div>'
+            if own_prod else
+            '<p><span class="chip prod">Production BLOCK calculated</span></p></div>'
+        )
     body += '<div class="card"><h2>Human - Shivoy Malhotra</h2>'
     for h in humans:
         for r in h["roles"]:
             body += f'<p><b>{html.escape(r["role"])}</b> | {html.escape(r["group"])} | {html.escape(r["capability"])}</p>'
-    body += '<p><span class="chip ok">prod-deployers manage Production</span></p></div></div>'
+    body += '<p>' + (
+        '<span class="chip ok">Human Production policy calculated: '
+        + html.escape(", ".join(pol["group"] + " " + pol["verb"] + " " + pol["resource"] for pol in human_production_policies))
+        + '</span>' if human_production_policies else
+        '<span class="chip block">No human Production policy found</span>'
+    ) + '</p></div></div>'
     sel = item.upper() if item.upper() in data else (sorted(data)[0] if data else "")
     opts = "".join(f'<option value="{i}"{" selected" if i==sel else ""}>{i}</option>' for i in sorted(data))
     d = data.get(sel, {"ticket":"","draft":"","audit":"","fps":{},"events":[],"flags":[]})
