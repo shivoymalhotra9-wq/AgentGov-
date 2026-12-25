@@ -7,3 +7,6 @@ venv/
 .DS_Store
 token_private.pem
 used_token_jtis.txt
+audit_log.anchor
+.audit_log.lock
+.audit_log.anchor.tmp

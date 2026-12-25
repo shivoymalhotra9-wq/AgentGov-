@@ -1,3 +1,4 @@
+import os
 import yaml
 
 def load(path):
@@ -43,12 +44,18 @@ print("\n=== TIMELINE (audit_log.jsonl) ===")
 prev = "GENESIS"
 chain_ok = True
 count = 0
-with open("audit_log.jsonl") as f:
-    for line in f:
+log_lines = open("audit_log.jsonl").read().splitlines() if os.path.exists("audit_log.jsonl") else []
+for line in log_lines:
         line = line.strip()
         if not line:
             continue
-        e = json.loads(line)
+        try:
+            e = json.loads(line)
+        except Exception:
+            chain_ok = False
+            count += 1
+            print(f"{count}. CORRUPT LOG LINE")
+            continue
         count += 1
         ts = datetime.datetime.fromtimestamp(e["ts"]).strftime("%Y-%m-%d %H:%M:%S")
         print(f"{count}. {ts} | {e.get('agent_id')} | {e.get('action')} | {e.get('item')} | {e.get('decision')} | {e.get('reason')}")
@@ -62,7 +69,9 @@ with open("audit_log.jsonl") as f:
             print(f"   HASH MISMATCH at line {count}")
         prev = e.get("hash")
 
-print(f"\nLog lines: {count} | Chain: {'VALID' if chain_ok else 'BROKEN'}")
+anchor = open("audit_log.anchor").read().strip() if os.path.exists("audit_log.anchor") else ""
+anchor_ok = bool(anchor and prev == anchor)
+print(f"\nLog lines: {count} | Chain: {'VALID' if chain_ok else 'BROKEN'} | Anchor: {'MATCH' if anchor_ok else 'MISMATCH/MISSING'}")
 
 import os, glob
 
@@ -88,11 +97,14 @@ for item in items:
 
 print("\n=== RISK FLAGS ===")
 flags = []
-with open("audit_log.jsonl") as f:
-    for line in f:
+for line in log_lines:
         if not line.strip():
             continue
-        e = json.loads(line)
+        try:
+            e = json.loads(line)
+        except Exception:
+            flags.append("CORRUPT AUDIT LOG LINE")
+            continue
         r = (e.get("reason") or "").lower()
         if e.get("decision") == "BLOCK" and "holds no policy" in r:
             flags.append(f"PRODUCTION/POLICY ATTEMPT BLOCKED: {e.get('agent_id')} {e.get('item')}")
@@ -104,6 +116,8 @@ with open("audit_log.jsonl") as f:
             flags.append(f"TOKEN ATTACK BLOCKED: {e.get('agent_id')} {e.get('item')}")
 if not chain_ok:
     flags.append("AUDIT CHAIN BROKEN - investigate immediately")
+if not anchor_ok:
+    flags.append("AUDIT LOG ANCHOR MISMATCH/MISSING - tail deletion or rewrite possible")
 # Human Production push has no Shim log line - known gap flag
 if os.path.exists("Production/item-001.tf"):
     flags.append("KNOWN GAP: Production file exists, human push not in Shim audit log")

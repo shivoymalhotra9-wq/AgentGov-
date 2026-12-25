@@ -1980,8 +1980,12 @@ def _audit_log_entries(item):
             try:
                 for line in log_file.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
-                    if line:
+                    if not line:
+                        continue
+                    try:
                         entries.append(json.loads(line))
+                    except Exception:
+                        continue
             except Exception:
                 entries = []
     want = (item or "").strip().upper()
@@ -2315,8 +2319,12 @@ def _all_audit_entries():
             try:
                 for line in log_file.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
-                    if line:
+                    if not line:
+                        continue
+                    try:
                         entries.append(json.loads(line))
+                    except Exception:
+                        continue
             except Exception:
                 entries = []
     return entries, shim_up
@@ -2546,8 +2554,15 @@ def ivip_screen(item: str = ""):
             x = line.split()
             policies.append({"group": x[2], "verb": x[4], "resource": x[5], "compartment": x[8]})
     events = []
+    corrupt_lines = 0
     if os.path.exists("audit_log.jsonl"):
-        events = [json.loads(l) for l in open("audit_log.jsonl") if l.strip()]
+        for line in open("audit_log.jsonl"):
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                corrupt_lines += 1
     def read(path):
         return open(path).read() if os.path.exists(path) else ""
     def fp(path):

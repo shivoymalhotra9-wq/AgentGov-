@@ -65,11 +65,13 @@ New endpoints in v6: POST /write-draft, POST /write-audit.
 Run it:
   python3 -m uvicorn shim:app --port 8000
 """
+import fcntl
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -101,6 +103,7 @@ PUBLIC_IP_FALSE_RE = re.compile(
 
 ITEM_ID_RE = re.compile(r"^ITEM-[0-9]+$")
 USED_TOKEN_JTIS = set()
+AUDIT_LOG_LOCK = threading.Lock()
 
 
 def valid_item_id(item):
@@ -489,37 +492,49 @@ def decide_with_token(agent_id, action, compartment, resource, token, item, fing
 
 
 def audit_log_append(agent_id, action, compartment, item, decision, reason, fingerprint_presented=None, fingerprint_expected=None):
-    """Append one hash-chained line to audit_log.jsonl.
-    Returns (True, entry) or (False, error)."""
-    prev_hash = "GENESIS"
-    try:
-        if AUDIT_LOG_FILE.exists():
-            lines = AUDIT_LOG_FILE.read_text(encoding="utf-8").strip().splitlines()
-            if lines:
-                last = json.loads(lines[-1])
-                prev_hash = str(last.get("hash", "GENESIS"))
-    except Exception as e:
-        return False, "cannot read audit log: " + str(e)
-    entry = {
-        "ts": int(time.time()),
-        "agent_id": agent_id,
-        "action": action,
-        "compartment": compartment,
-        "item": item or "",
-        "decision": decision,
-        "reason": reason,
-        "fingerprint_presented": fingerprint_presented,
-        "fingerprint_expected": fingerprint_expected,
-        "prev_hash": prev_hash,
-    }
-    payload = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-    entry["hash"] = hashlib.sha256((prev_hash + payload).encode("utf-8")).hexdigest()
-    try:
-        with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, sort_keys=True) + "\n")
-    except Exception as e:
-        return False, "cannot write audit log: " + str(e)
-    return True, entry
+    """Append one hash-chained line. Locked, anchored, fail-closed."""
+    with AUDIT_LOG_LOCK:
+        lock_file = open(BASE / ".audit_log.lock", "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            prev_hash = "GENESIS"
+            try:
+                if AUDIT_LOG_FILE.exists():
+                    lines = [line for line in AUDIT_LOG_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    if lines:
+                        prev_hash = str(json.loads(lines[-1]).get("hash", "GENESIS"))
+            except Exception as e:
+                return False, "cannot read audit log: " + str(e)
+            entry = {
+                "ts": int(time.time()),
+                "agent_id": agent_id,
+                "action": action,
+                "compartment": compartment,
+                "item": item or "",
+                "decision": decision,
+                "reason": reason,
+                "fingerprint_presented": fingerprint_presented,
+                "fingerprint_expected": fingerprint_expected,
+                "prev_hash": prev_hash,
+            }
+            payload = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+            entry["hash"] = hashlib.sha256((prev_hash + payload).encode("utf-8")).hexdigest()
+            try:
+                with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, sort_keys=True) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                anchor_tmp = BASE / ".audit_log.anchor.tmp"
+                anchor_tmp.write_text(entry["hash"] + "\n", encoding="utf-8")
+                os.replace(anchor_tmp, BASE / "audit_log.anchor")
+            except Exception as e:
+                return False, "cannot write audit log: " + str(e)
+            return True, entry
+        finally:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_file.close()
 
 
 @app.get("/health")
@@ -549,14 +564,26 @@ def fingerprint(item: str = ""):
 @app.get("/audit")
 def audit():
     if not AUDIT_LOG_FILE.exists():
-        return {"entries": []}
+        return {"entries": [], "corrupt_lines": 0}
     entries = []
+    corrupt = 0
     with open(AUDIT_LOG_FILE, encoding="utf-8") as f:
         for raw in f:
             raw = raw.strip()
-            if raw:
+            if not raw:
+                continue
+            try:
                 entries.append(json.loads(raw))
-    return {"entries": entries}
+            except Exception:
+                corrupt += 1
+    anchor_file = BASE / "audit_log.anchor"
+    anchor = anchor_file.read_text(encoding="utf-8").strip() if anchor_file.exists() else ""
+    latest = str(entries[-1].get("hash", "")) if entries else ""
+    return {
+        "entries": entries,
+        "corrupt_lines": corrupt,
+        "anchor_match": bool(anchor and latest and anchor == latest),
+    }
 
 
 @app.post("/check")
